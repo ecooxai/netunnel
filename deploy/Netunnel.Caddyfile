@@ -1,0 +1,7 @@
+# Add only this exact name to the edge's existing Caddy configuration.
+# Explicit :443 preserves the existing apex site's global https_port 10443.
+https://tunnel.example.com:443 {
+	reverse_proxy 127.0.0.1:18180 {
+		header_up Host {host}
+	}
+}

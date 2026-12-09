@@ -1,0 +1,6 @@
+# Contributing and testing
+- Start with README.md. Treat generated profiles, client tokens, CA/private keys, certificates, SQLite ledgers and runtime output as local files; never add them to Git.
+- Test with disposable loopback listeners and synthetic fixtures. Do not publish system services, home directories or a generic TCP/UDP proxy in Quick mode.
+- Keep private relay interfaces loopback-only; new public endpoints must have explicit authentication, certificate verification, rate limits and narrow targets.
+- Use normal TLS validation for live checks. Verify negotiated protocols and exact request path/query and response bytes rather than inferring support from configuration.
+- Run the relevant smoke tests from README.md; include the protocol actually negotiated and whether tests were loopback or public.

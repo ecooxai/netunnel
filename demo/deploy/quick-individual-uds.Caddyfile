@@ -1,0 +1,68 @@
+# Candidate for one bounded Quick pilot; validate/rollback before merge.
+# Put 'on_demand_tls { ask http://127.0.0.1:18483/allow }' in the existing global block.
+# Replace only the exact static t trial block (never add a duplicate t server).
+https://t.dotnet.ddnsgeek.com:10443 {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			disable_tlsalpn_challenge
+		}
+	}
+	route {
+		@control {
+			method POST
+			path /v1/enroll /v1/poll /v1/reply
+			expression `{http.request.host} == {http.request.tls.server_name}`
+		}
+		reverse_proxy @control unix//run/netunnel-quick/http.sock {
+			header_up -Cookie
+			header_up -Proxy-Authorization
+			header_up -Forwarded
+			header_down -Set-Cookie
+			header_down -Set-Cookie2
+			header_down -Clear-Site-Data
+		}
+		@static {
+			method GET HEAD
+			path / /health
+			expression `{http.request.host} == {http.request.tls.server_name}`
+		}
+		respond @static "Netunnel exact-name ACME canary (t; edge fixture only)." 200
+		respond 404
+	}
+}
+https://*.dotnet.ddnsgeek.com:10443 {
+	tls {
+		on_demand
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			disable_tlsalpn_challenge
+		}
+	}
+	route {
+		@tenant {
+			not path /v1 /v1/*
+			expression `{http.request.host}.matches('^qt-[a-z0-9]([a-z0-9-]{0,58}[a-z0-9])?[.]dotnet[.]ddnsgeek[.]com$') && {http.request.host} == {http.request.tls.server_name}`
+		}
+		reverse_proxy @tenant unix//run/netunnel-quick/http.sock {
+			header_up -Cookie
+			header_up -Authorization
+			header_up -Proxy-Authorization
+			header_up -Forwarded
+			header_down -Set-Cookie
+			header_down -Set-Cookie2
+			header_down -Clear-Site-Data
+			header_down -Service-Worker-Allowed
+			header_down -Refresh
+			header_down -Access-Control-Allow-Origin
+			header_down -Access-Control-Allow-Credentials
+			header_down Cache-Control "no-store"
+			header_down Content-Security-Policy "sandbox allow-scripts; default-src 'self' data:; worker-src 'none'; child-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
+			header_down Cross-Origin-Opener-Policy "same-origin"
+			header_down X-Content-Type-Options "nosniff"
+			header_down Referrer-Policy "no-referrer"
+		}
+		respond 404
+	}
+}
+

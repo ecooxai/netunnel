@@ -1,0 +1,143 @@
+# Netunnel
+
+Netunnel forwards a service on a private machine through a gateway you operate. The main mode uses an operator-issued route and mutual TLS. The client initiates the connection; it does not need an SSH account on the gateway or an inbound port on the client machine.
+
+| Mode | What it does |
+| --- | --- |
+| **Native relay** | Pre-provisioned HTTP routes and opt-in raw TCP/UDP. It uses the pinned [frp](https://github.com/fatedier/frp) transport on a dedicated TLS port. |
+| **Local helpers** | Run a synthetic HTTP diagnostic page or a read-only static file origin on loopback. No server account, DNS, or certificate is needed. |
+| **Quick** | Publish one loopback HTTP app to a temporary public HTTPS link through a compatible Quick broker. The compact client and local lab are included; the public broker configuration is deployment-specific. |
+
+Operating the software does not require a paid tunnel provider. Your host, DNS, or network provider may still charge you.
+
+## Run a local test
+
+From the project checkout, use Python 3.11 or newer. Native relay setup also needs OpenSSL; automatic frp downloads are available for Linux amd64.
+
+```sh
+./netunnel test -p 3300   # http://127.0.0.1:3300/
+./netunnel file           # current directory at http://127.0.0.1:8000/
+./netunnel file ./public  # a specific existing directory
+```
+
+Use separate terminals or stop the previous command with Ctrl-C. If a port is in use, choose another with `-p`. The test page uses synthetic data, not host files. The file server is read-only: open a known path or a directory's `index.html`. It never generates listings or follows symlinks, and it rejects hidden paths and common credential filenames. Use a small, reviewed folder; filename checks are not a privacy boundary. Both commands stay on loopback unless you expressly pass `-s`.
+
+## Set up your own server: native relay
+
+This walkthrough maps `https://demo.example.net/` to an app on the **client** at `127.0.0.1:3300`. Replace the example DNS names and example interface address with values you control.
+
+| Connection | Example |
+| --- | --- |
+| Netunnel client to gateway | `gateway.example.net:17443` (native mTLS over TCP, not HTTPS) |
+| Public visitor to web edge | `https://demo.example.net/` |
+| Web edge to Netunnel HTTP listener | Gateway loopback `127.0.0.1:18180`, with the visitor Host preserved |
+| Netunnel client to the app | Client loopback `127.0.0.1:3300` |
+
+### 1. Install and provision a route
+
+On both machines, run from the same version of the project checkout:
+
+```sh
+./netunnel fetch
+```
+
+This downloads and checks the pinned frp release before installing its executables in the checkout's ignored tools directory. On another architecture, first obtain and verify matching frp binaries yourself and point `NETUNNEL_BIN_DIR` at their directory. Only the Linux amd64 download is automated here.
+
+Configure `gateway.example.net` and `demo.example.net` in DNS to point at the gateway as appropriate. The Netunnel control connection needs a **direct TCP route**, not an HTTP-only proxy. On the gateway, pick a free private HTTP ingress port and the actual operating-system interface address on which to listen for clients. Use source-restricted firewall rules for the control port when practical. Create a new, operator-private bundle (the output directory must not already exist):
+
+```sh
+umask 077
+EDGE_BIND=203.0.113.10  # replace with a local IPv4 assigned to your gateway
+BUNDLE="$HOME/netunnel-demo-bundle"  # use a fresh path
+./netunnel init \
+  --domain example.net --name demo \
+  --gateway gateway.example.net --bind "$EDGE_BIND" --port 17443 \
+  --http-port 18180 --http-target 3300 \
+  --output "$BUNDLE"
+```
+
+This issues separate `edge/` and `client/` directories. Each contains its own identity, a copy of the private CA's **public** certificate, and its role-specific profile. Netunnel uses mutual TLS and a per-profile token; the client validates the gateway name. The operator must securely deliver **only** `client/` to the authorized client user; never share `edge/`, copy either bundle into a repository or web root, print the token, or reuse a leaked bundle. Keep directories at mode 0700 and private files at 0600. To revoke a leaked pair, stop the old relay and issue/redeploy a fresh bundle; distribute it through a trusted channel.
+
+### 2. Start the gateway and origin
+
+On the gateway:
+
+```sh
+./netunnel server --config "$HOME/netunnel-demo-bundle/edge/profile.json"
+```
+
+On the client, run your HTTP application on loopback port 3300. For a demo use `./netunnel test -p 3300` in another foreground terminal. Place the complete issued `client/` directory at `$HOME/netunnel-demo-client`, then start the client:
+
+```sh
+./netunnel client --config "$HOME/netunnel-demo-client/profile.json"
+```
+
+With a one-route profile the name is read from the bundle. For a profile with multiple protocol routes, pass the exact preassigned name, for example `--name demo`. Do not replace the gateway name with its IP or change the requested route to claim another hostname. There is no public self-service enrollment for this native mode. The server and client are foreground processes; configure supervision separately if you want persistence across restart.
+
+### 3. Add public HTTPS
+
+On a gateway with Caddy, add **only** the designated visitor virtual host to the active configuration:
+
+```caddyfile
+demo.example.net {
+    reverse_proxy 127.0.0.1:18180
+}
+```
+
+Preserve the visitor HTTP Host; the pinned frp HTTP virtual host matches this name. Do not route visitor traffic to the control port. The public edge certificate is separate from the native tunnel's private mTLS CA. It must cover `demo.example.net` exactly, or by an applicable wildcard; a certificate for `example.net` alone does not cover its child. If using automatic public issuance, confirm authorized DNS, that Caddy can answer the applicable ACME challenge, and that its certificate account/storage is managed securely. HTTP-01 ordinarily needs public TCP/80, TLS-ALPN-01 public TCP/443; wildcard issuance normally uses DNS-01. Do not enable catch-all on-demand TLS for a native route.
+
+Validate the entire effective Caddy configuration using the active service's binary and config path, then gracefully reload that service. For a typical Caddyfile installation, validation is:
+
+```sh
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+```
+
+Only expose the actual ingress required: TCP/443 for ordinary HTTPS, and UDP/443 if your Caddy instance is configured for HTTP/3. HTTPS and QUIC on those low ports need the authorized web edge service's listener privileges, not elevated privileges on the loopback HTML app or the client. Establish gateway control TCP/17443 separately; Netunnel's backend HTTP/raw listeners stay on loopback. Do not expose Caddy's admin API. Verify from outside the gateway using your normal trust store:
+
+```sh
+curl --fail --http2 --write-out '\nHTTP %{http_version}\n' https://demo.example.net/ping
+curl --fail --http3-only --write-out '\nHTTP %{http_version}\n' https://demo.example.net/ping
+```
+
+Use curl with the requested features; the endpoint above uses the built-in test origin. Check the expected application response and actual HTTP version. H2 negotiation can fall back to HTTP/1.1; H3 must be tested independently. On shutdown, stop the dedicated client and gateway processes, remove only your route and its authorized firewall changes, revalidate/reload Caddy, and confirm the fixture is no longer reachable.
+
+### Raw TCP/UDP, QUIC, and browser transports
+
+To provision raw routes, add explicit port pairs to a new `init` bundle: `--tcp-port 18181 --tcp-target 3301` and/or `--udp-port 18182 --udp-target 3302`. Use `--tcp-wire-port` to select a known free gateway loopback carrier when provisioning on a different machine. These listeners are private by default; the HTTP Caddy stanza does not expose them. For a separate, authorized public ingress, run on the gateway:
+
+```sh
+./netunnel raw --config "$HOME/netunnel-demo-bundle/edge/profile.json" \
+  --listen "$EDGE_BIND" --tcp-port 19181 --udp-port 19182
+```
+
+Select only the provisioned protocols and open only the approved external ports. The raw listener is not a user-authentication or TLS layer. For end-to-end TCP TLS, let the intended application terminate TLS on the TCP route; for QUIC/WebTransport, the application must support the protocol and present a valid certificate when required, with its own reachable UDP port that does not conflict with Caddy. A WebRTC app also needs suitable signaling and a viable ICE path, potentially STUN/TURN; raw UDP forwarding is not a TURN service. A Caddy-terminated H3 web request is not end-to-end QUIC, and an HTTP page cannot verify media/data transports.
+
+For applications signing exact query bytes, the native **HTTP vhost** can sanitize a query field containing a raw semicolon; an encoded `%3B` is distinct. Use an appropriate raw application route when byte-for-byte request-target handling is required, and test it against your origin.
+
+## Quick link mode
+
+The client syntax below requires an existing, compatible Quick HTTPS broker. Put its exact approved hostname into `QUICK_RELAY`; it is **not** the native relay gateway from the walkthrough. The public staging client restricts accepted relay hostnames to its configured list; merely substituting an arbitrary domain or adding DNS will not make it work.
+
+```sh
+./netunnel -s "$QUICK_RELAY" -n demo -p 3300 -t 1h
+./netunnel test -p 3300 -s "$QUICK_RELAY" -n diagnostic -t 1min
+./netunnel file ./public -s "$QUICK_RELAY" -n files
+```
+
+Run one invocation at a time for a given local port. `-n` requests a label; the broker allocates the actual unique guest hostname. The client prints the verified URL once ready. Keep its foreground process running. A current broker keeps an untimed lease while authenticated control polling remains active; `-t` sets a fixed elapsed limit from successful enrollment (up to 24 hours). Transient errors retry after about five seconds, preserving the same URL while the lease is valid. An expired lease may receive a different URL within the remaining duration, not a deadline reset. Ctrl-C attempts to close the lease; a lost client is reclaimed by the heartbeat idle window. Older brokers do not implement these updated lifetime rules.
+
+Quick is intentionally **limited HTTP**, not native H3, arbitrary TCP/UDP, WebSocket, WebRTC, or WebTransport. The public guest pages run in an opaque sandbox without normal same-origin storage or cookies. The staged broker allows bodies up to 32 KiB per request and 256 KiB per response, one in-flight visitor request per lease, and up to eight active leases globally. Updated leases are limited to eight visitor requests per second and 30 per rolling 120 seconds. A 15-second authenticated-heartbeat idle window reclaims a lost client. Enrollment and certificate authorization have additional limits; these defaults are not a production capacity promise. `file -s` requires an explicit, reviewed subdirectory and rejects whole home/root and other sensitive trees. A public guest URL is not authentication. Never expose a management endpoint or an arbitrary home, project, or temporary directory.
+
+**Operator scope:** the local Quick broker is a private test lab. A public deployment needs its own compatible edge, separate enrollment and guest routing, durable lease/certificate limits, appropriate browser isolation, trusted certificate issuance, and monitoring/rollback. This repository does not provide a portable one-command public Quick server installer. Use the native procedure above for a reproducible operator-managed relay.
+
+## Test and dependencies
+
+After `./netunnel fetch`, run the native loopback integration:
+
+```sh
+python3 -B tests/run_local.py
+python3 -B quick/test_origin_smoke.py
+python3 -B quick/file_smoke.py
+```
+
+The loopback suite does not verify public DNS, certificate issuance, firewall behavior, or transport performance across the Internet. See [third-party notices](THIRD_PARTY.md) for the frp version and license.

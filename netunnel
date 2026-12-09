@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Netunnel: operator-issued, mutually authenticated, fixed-route reverse tunnels."""
+import argparse
+import contextlib
+import hashlib
+import http.server
+import ipaddress
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+
+VERSION = '0.72.0'
+ARCHIVE = f'frp_{VERSION}_linux_amd64'
+URL = f'https://github.com/fatedier/frp/releases/download/v{VERSION}/{ARCHIVE}.tar.gz'
+SHA = 'daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804'
+BIN = Path(os.environ.get('NETUNNEL_BIN_DIR',Path(__file__).resolve().parent/'.netunnel/bin')).resolve()
+LABEL = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\Z')
+ROLES = ('edge','client')
+def fail(msg): raise ValueError(msg)
+def port(n):
+    n=int(n)
+    if not 1 <= n <= 65535: fail('port outside 1..65535')
+    return n
+def dns(s):
+    if not isinstance(s,str) or len(s)>253 or not all(LABEL.fullmatch(i) for i in s.split('.')): fail('invalid DNS name (use lower-case ASCII)')
+    return s
+def gateway(s):
+    try: return str(ipaddress.ip_address(s))
+    except ValueError: return dns(s)
+def origin(n):
+    if port(n)==10000: fail('port 10000 is reserved for the Ruby management service; select an application port')
+    return n
+
+def fetch():
+    if platform.system()!='Linux' or platform.machine() not in ('x86_64','amd64'): fail('bundled fetch supports Linux x86_64 only; supply matching frpc/frps via NETUNNEL_BIN_DIR on other platforms')
+    BIN.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BIN) as temporary:
+        tmp=Path(temporary)
+        with urllib.request.urlopen(URL,timeout=45) as r, (tmp/'archive').open('wb') as out:
+            h=hashlib.sha256()
+            for chunk in iter(lambda:r.read(1<<20),b''):
+                h.update(chunk); out.write(chunk)
+        if not secrets.compare_digest(h.hexdigest(),SHA): fail('upstream artifact checksum mismatch')
+        with tarfile.open(tmp/'archive','r:gz') as tar:
+            for exe in ('frps','frpc'):
+                member=tar.getmember(f'{ARCHIVE}/{exe}')
+                if not member.isfile(): fail('upstream archive member is not a regular file')
+                with tar.extractfile(member) as src, (tmp/exe).open('wb') as dst: shutil.copyfileobj(src,dst)
+                (tmp/exe).chmod(0o755)
+            for exe in ('frps','frpc'): (tmp/exe).replace(BIN/exe)
+    print(f'Installed frp {VERSION}; verified release SHA-256 {SHA}')
+
+def openssl(*args):
+    subprocess.run(['openssl',*map(str,args)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True)
+def key(p):
+    openssl('ecparam','-name','prime256v1','-genkey','-noout','-out',p)
+def generate(a):
+    target=Path(a.output).expanduser().resolve()
+    name=a.name; domain=dns(a.domain); host=gateway(a.gateway)
+    if not LABEL.fullmatch(name): fail('name must be a single lower-case DNS label')
+    dns(name+'.'+domain)
+    bind=str(ipaddress.ip_address(a.bind))
+    routes={'http':{'port':port(a.http_port),'target':origin(a.http_target)}}
+    for typ in ('tcp','udp'):
+        rp=getattr(a,typ+'_port'); lp=getattr(a,typ+'_target')
+        if (rp is None)!=(lp is None): fail(f'supply both --{typ}-port and --{typ}-target')
+        if rp is not None: routes[typ]={'port':port(rp),'target':origin(lp)}
+    # UDP and TCP can intentionally share a public port, e.g. HTTPS and H3.
+    tcpports=[a.port,routes['http']['port']]+([routes['tcp']['port']] if 'tcp' in routes else [])
+    if len(set(tcpports))!=len(tcpports): fail('control, HTTP and raw TCP listener ports must be distinct')
+    if 10000 in [a.port]+[v['port'] for v in routes.values()]: fail('do not bind the management port 10000')
+    if a.tcp_wire_port is not None and 'tcp' not in routes: fail('--tcp-wire-port needs a TCP route')
+    if 'tcp' in routes:
+        wire=a.tcp_wire_port
+        if wire is None:
+            while True:
+                with socket.socket() as reservation:
+                    reservation.bind(('127.0.0.1',0)); wire=reservation.getsockname()[1]
+                if wire not in (tcpports+[10000]): break
+        if wire in tcpports+[10000]: fail('wire port must be distinct from TCP listeners')
+        routes['tcp']['wire_port']=wire
+    token=secrets.token_hex(32)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    # No overwrites. Rename only a complete tree; reserve new path up front.
+    target.mkdir(mode=0o700)
+    try:
+        with tempfile.TemporaryDirectory(dir=target) as td:
+            temp=Path(td); ca=temp/'ca.pem'; cak=temp/'ca.key'; key(cak)
+            openssl('req','-new','-x509','-sha256','-days','3650','-key',cak,'-out',ca,
+                    '-subj','/CN=Netunnel private CA','-addext','basicConstraints=critical,CA:TRUE,pathlen:0','-addext','keyUsage=critical,keyCertSign,cRLSign')
+            for role in ROLES:
+                path=target/role; path.mkdir(mode=0o700); shutil.copyfile(ca,path/'ca.pem')
+                key(path/'identity.key'); csr=temp/(role+'.csr'); ext=temp/(role+'.ext')
+                openssl('req','-new','-sha256','-key',path/'identity.key','-subj',f'/CN=netunnel-{role}','-out',csr)
+                sans=''
+                if role=='edge':
+                    try: ipaddress.ip_address(host); san='IP:'+host
+                    except ValueError: san='DNS:'+host
+                    sans='subjectAltName='+san+'\n'
+                ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage='+('serverAuth' if role=='edge' else 'clientAuth')+'\n'+sans)
+                openssl('x509','-req','-sha256','-days',str(a.cert_days),'-in',csr,'-CA',ca,'-CAkey',cak,'-set_serial',str(secrets.randbits(158)+1),'-extfile',ext,'-out',path/'identity.pem')
+                p={'version':1,'role':role,'domain':domain,'name':name,'gateway':host,'port':a.port,'token':token,
+                   'routes':{k:({kk:vv for kk,vv in v.items() if kk!='target'} if role=='edge' else v) for k,v in routes.items()}}
+                if role=='edge': p['bind']=bind
+                (path/'profile.json').write_text(json.dumps(p,indent=2)+'\n')
+        print(f'Created {target}/edge and {target}/client (private); reserved {name}.{domain}')
+    except BaseException:
+        shutil.rmtree(target); raise
+
+def kv(k,v): return k+' = '+json.dumps(v,ensure_ascii=True)+'\n'
+def makecfg(p,d,server,plugin=None):
+    r=p['routes']; name=p['name']; hostname=name+'.'+p['domain']; out=''
+    if server:
+        for k,v in [('bindAddr',p['bind']),('bindPort',p['port']),('proxyBindAddr','127.0.0.1'),('vhostHTTPPort',r['http']['port']),('maxPortsPerClient',3),('detailedErrorsToClient',False),('transport.tls.force',True)]:
+            out+=kv(k,v)
+        raw={int(v.get('wire_port',v['port'])) for k,v in r.items() if k in ('tcp','udp')}
+        if raw: out+='allowPorts = ['+', '.join('{ single = %d }'%i for i in sorted(raw))+']\n'
+    else:
+        for k,v in [('serverAddr',p['gateway']),('serverPort',p['port']),('loginFailExit',True),('transport.tls.enable',True),('transport.tls.serverName',p['gateway'])]:
+            out+=kv(k,v)
+    if 'udp' in r: out+=kv('udpPacketSize',65507)
+    for k,v in [('auth.method','token'),('auth.token',p['token']),('auth.additionalScopes',['HeartBeats','NewWorkConns']),('transport.tls.certFile',str(d/'identity.pem')),('transport.tls.keyFile',str(d/'identity.key')),('transport.tls.trustedCaFile',str(d/'ca.pem'))]:
+        out+=kv(k,v)
+    if server:
+        address,secret=plugin
+        out+='\n[[httpPlugins]]\n'+kv('name','netunnel-policy')+kv('addr',address)+kv('path',secret)+kv('ops',['NewProxy'])
+    else:
+        for typ,v in r.items():
+            out+='\n[[proxies]]\n'+kv('name',name+'-'+typ)+kv('type',typ)+kv('localIP','127.0.0.1')+kv('localPort',origin(v['target']))
+            out+=kv('customDomains',[hostname]) if typ=='http' else kv('remotePort',v.get('wire_port',v['port']))
+    return out
+
+def allowed(p,c):
+    typ=c.get('proxy_type'); r=p['routes']
+    if typ not in r or c.get('proxy_name')!=p['name']+'-'+typ: return False
+    if any(c.get(k) for k in ('group','group_key','subdomain','locations','http_user','http_pwd','host_header_rewrite','headers','response_headers','route_by_http_user','multiplexer','allow_users','sk')): return False
+    if typ=='http': return c.get('custom_domains')==[p['name']+'.'+p['domain']] and not c.get('remote_port')
+    return typ in ('tcp','udp') and c.get('remote_port')==r[typ].get('wire_port',r[typ]['port']) and not c.get('custom_domains')
+
+def policy(p):
+    secret='/policy/'+secrets.token_urlsafe(24)
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*_): pass
+        def do_POST(self):
+            try:
+                if not secrets.compare_digest(self.path.split('?',1)[0],secret):
+                    self.send_error(404); return
+                n=int(self.headers.get('Content-Length','0'))
+                if not 0<n<=65536: self.send_error(400); return
+                self.connection.settimeout(3)
+                req=json.loads(self.rfile.read(n))
+                ok=req.get('op')=='NewProxy' and allowed(p,req['content'])
+            except (ValueError,KeyError,TypeError,AttributeError,OSError): ok=False
+            ans={'reject':not ok,'unchange':bool(ok)}
+            if not ok: ans['reject_reason']='route not provisioned'
+            body=json.dumps(ans).encode()
+            self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+    srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    threading.Thread(target=srv.serve_forever,daemon=True).start()
+    return srv,(f'127.0.0.1:{srv.server_port}',secret)
+
+def run(a):
+    server=a.cmd=='server'; path=Path(a.config).expanduser().resolve(); d=path.parent
+    p=json.loads(path.read_text())
+    if p['version']!=1 or p['role']!=('edge' if server else 'client'): fail('wrong profile role or version')
+    if not server:
+        if a.name is None and len(p['routes'])!=1:
+            fail('--name is required for profiles with multiple provisioned routes')
+        if a.name is not None and a.name!=p['name']:
+            fail('name does not match this provisioned client')
+    exe=BIN/('frps' if server else 'frpc')
+    if not exe.is_file(): fail('run ./netunnel fetch first (or set NETUNNEL_BIN_DIR)')
+    ver=subprocess.check_output([exe,'-v'],text=True).strip()
+    if ver!=VERSION: fail('frp version mismatch: expected '+VERSION)
+    for file in (path,d/'identity.key'):
+        if file.stat().st_mode & 0o077: fail('restrict '+str(file)+' to its owner (chmod 600)')
+    srv=side=None
+    try:
+        if 'tcp' in p['routes']:
+            from netunnel_io import Loop
+            rt=p['routes']['tcp']
+            if 'wire_port' not in rt: fail('reissue old TCP profile: missing wire port')
+            side=Loop()
+            if server: side.tcp('127.0.0.1',rt['port'],rt['wire_port'],'encode')
+            else: rt['target']=side.tcp('127.0.0.1',0,origin(rt['target']),'decode')
+        srv,pl=policy(p) if server else (None,None)
+        with tempfile.TemporaryDirectory(prefix='netunnel-') as work:
+            conf=Path(work)/'config.toml'; conf.write_text(makecfg(p,d,server,pl))
+            proc=subprocess.Popen([exe,'-c',conf],stdin=subprocess.DEVNULL)
+            def stop(_signum,_frame): proc.terminate()
+            for sig in (signal.SIGINT,signal.SIGTERM): signal.signal(sig,stop)
+            try: return proc.wait()
+            finally:
+                if proc.poll() is None: proc.terminate(); proc.wait()
+    finally:
+        if srv: srv.shutdown();srv.server_close()
+        if side: side.close()
+
+def main():
+    os.umask(0o077)
+    fields=sys.argv[1:]
+    if fields and fields[0] in ('test','file'):
+        sys.path.insert(0,str(Path(__file__).resolve().parent/'quick'))
+        from local_mode import main as origin_main
+        return origin_main(fields[0],fields[1:])
+    if fields and (fields[0] in ('-s','-n','-p','-t','--server','--name','--port','--time','--tls-name')
+                   or fields[0].startswith(('--server=','--name=','--port=','--time=','--tls-name='))):
+        sys.path.insert(0,str(Path(__file__).resolve().parent/'quick'))
+        from publish import main as quick_main
+        return quick_main(fields)
+    par=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Quick: netunnel -s RELAY_HOST[:PORT] [-n NAME] -p LOCAL_PORT [-t 1h]\n'
+               'Test:  netunnel test [-p 3300] [-s RELAY] (local unless -s)\n'
+               'Files: netunnel file [DIR] [-p 8000] [-s RELAY] (local unless -s and DIR)')
+    cmds=par.add_subparsers(dest='cmd',required=True)
+    cmds.add_parser('fetch',help='download and verify pinned Linux AMD64 frp')
+    cmds.add_parser('test',help='serve an isolated synthetic HTTP diagnostic')
+    cmds.add_parser('file',help='serve explicitly selected files read-only')
+    i=cmds.add_parser('init',help='issue role-separated profiles into a new private directory')
+    for k in ('domain','name','gateway','output'): i.add_argument('--'+k,required=True)
+    i.add_argument('--bind',default='127.0.0.1',help='control listener IP only; HTTP/raw listeners stay loopback')
+    for n,v in [('port',17443),('http-port',18180),('http-target',18080),('tcp-port',None),('tcp-target',None),('udp-port',None),('udp-target',None)]:
+        i.add_argument('--'+n,type=port,default=v)
+    i.add_argument('--tcp-wire-port',type=port,help='fixed internal loopback TCP carrier port; default selects an unused port during issuance')
+    i.add_argument('--cert-days',type=int,default=365)
+    for cmd in ('server','client'):
+        s=cmds.add_parser(cmd,help='run the '+cmd+' in foreground');s.add_argument('--config',required=True)
+        if cmd=='client':
+            s.add_argument('--name',help='exact issued name; optional for a single-route profile')
+    raw=cmds.add_parser('raw',help='opt in to per-port ingress for provisioned TCP or UDP')
+    raw.add_argument('--config',required=True);raw.add_argument('--listen',required=True,help='explicit IPv4 interface')
+    raw.add_argument('--tcp-port',type=port);raw.add_argument('--udp-port',type=port)
+    a=par.parse_args()
+    if a.cmd=='raw':
+        import asyncio
+        from netunnel_io import raw_listeners
+        p=json.loads(Path(a.config).expanduser().read_text())
+        if p.get('role')!='edge' or p.get('version')!=1: fail('raw needs a current edge profile')
+        try: return asyncio.run(raw_listeners(p,a.listen,a.tcp_port,a.udp_port))
+        except KeyboardInterrupt: return 0
+    if a.cmd=='init':
+        if not 1<=a.cert_days<=365: fail('certificate validity must be 1..365 days')
+        return generate(a)
+    if a.cmd=='fetch': return fetch()
+    return run(a)
+if __name__=='__main__':
+    try: sys.exit(main() or 0)
+    except (ValueError,KeyError,OSError,subprocess.CalledProcessError) as err:
+        if isinstance(err,subprocess.CalledProcessError) and err.stderr:
+            print(err.stderr.decode(errors='replace') if isinstance(err.stderr,bytes) else err.stderr,file=sys.stderr)
+        sys.exit('netunnel: '+str(err))

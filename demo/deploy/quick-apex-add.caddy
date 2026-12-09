@@ -1,0 +1,16 @@
+	# Quick control only; the owned legacy reverse proxies continue unchanged.
+	route {
+		@quick_control {
+			method POST
+			path /v1/enroll /v1/poll /v1/reply
+			expression `{http.request.host} == {http.request.tls.server_name}`
+		}
+		reverse_proxy @quick_control unix//run/netunnel-quick/http.sock {
+			header_up -Cookie
+			header_up -Proxy-Authorization
+			header_up -Forwarded
+			header_down -Set-Cookie
+			header_down -Set-Cookie2
+			header_down -Clear-Site-Data
+		}
+	}
