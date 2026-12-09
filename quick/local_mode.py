@@ -40,6 +40,9 @@ def main(kind,argv):
     p=argparse.ArgumentParser(prog=f"netunnel {kind}",description=purpose)
     if kind=="file":
         p.add_argument("directory",nargs="?",help="default: current working directory; an explicit non-home directory is required with -s")
+    else:
+        p.add_argument("--full","--dashboard",action="store_true",
+                       help="launch the existing full dashboard locally with Deno 2 (HTTP/1.1 and WS)")
     default_port=3300 if kind=="test" else 8000
     p.add_argument("-p","--port",type=port,default=default_port,help=f"local loopback port (default {default_port})")
     p.add_argument("-s","--server",help="explicitly publish through a verified Quick HTTPS relay")
@@ -50,6 +53,11 @@ def main(kind,argv):
     if not a.server and (a.name is not None or a.tls_name is not None):
         p.error("-n and --tls-name require -s")
     try:
+        if kind=="test" and a.full:
+            if a.server:
+                p.error("--full is loopback-only; ordinary Quick does not forward the full dashboard's WSS/UDP protocols")
+            from full_test import run
+            return run(a.port,a.time)
         if a.server is not None:address(a.server,a.tls_name)
         if kind=="file":
             from file_origin import make_server

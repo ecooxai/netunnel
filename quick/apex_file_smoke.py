@@ -39,7 +39,7 @@ def main():
              run_caddy(a.caddy,d,gate.server_port,broker.server_port,secret) as ca:
             argv=[sys.executable,"-B","-c",BOOT,str(CLI),"file",str(fixture),"-s",STAGE_CONTROL,
                   "-p",str(port),"-n","apex-file"]
-            cmd=open_process(argv,dict(os.environ,SSL_CERT_FILE=str(ca)))
+            cmd=open_process(argv,dict(os.environ,SSL_CERT_FILE=str(ca),XDG_CONFIG_HOME=str(d/"owner-config")))
             guest="qt-apex-file."+STAGE_ZONE
             try:
                 assert ready(cmd)==f"https://{guest}:{STAGE_PORT}/"

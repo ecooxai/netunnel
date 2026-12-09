@@ -4,3 +4,5 @@
 - Keep private relay interfaces loopback-only; new public endpoints must have explicit authentication, certificate verification, rate limits and narrow targets.
 - Use normal TLS validation for live checks. Verify negotiated protocols and exact request path/query and response bytes rather than inferring support from configuration.
 - Run the relevant smoke tests from README.md; include the protocol actually negotiated and whether tests were loopback or public.
+
+For local full-dashboard changes, run `python3 -B quick/full_test_smoke.py --chromium /path/to/chromium` with Deno 2 and Node 22+ installed. Do not publish the full local fixture or claim native relay protocols from loopback checks.

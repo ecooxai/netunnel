@@ -87,7 +87,7 @@ def caddy(binary):
              run_caddy(binary,d,gate.server_port,broker.server_port,secret) as ca:
             cmd=[sys.executable,"-B","-c",BOOT,str(CLI),"test","-s",f"127.0.0.1:{STAGE_PORT}",
                  "--tls-name",STAGE_CONTROL,"-n","fixture","-p",str(p)]
-            child=open_process(cmd,dict(os.environ,SSL_CERT_FILE=str(ca)))
+            child=open_process(cmd,dict(os.environ,SSL_CERT_FILE=str(ca),XDG_CONFIG_HOME=str(d/"owner-config")))
             host="qt-fixture."+STAGE_ZONE
             try:
                 assert ready(child)==f"https://{host}:{STAGE_PORT}/"

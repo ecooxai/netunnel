@@ -222,7 +222,7 @@ def main():
         return quick_main(fields)
     par=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='Quick: netunnel -s RELAY_HOST[:PORT] [-n NAME] -p LOCAL_PORT [-t 1h]\n'
-               'Test:  netunnel test [-p 3300] [-s RELAY] (local unless -s)\n'
+               'Test:  netunnel test [-p 3300] [-s RELAY] (local unless -s); test --full for the local Deno dashboard\n'
                'Files: netunnel file [DIR] [-p 8000] [-s RELAY] (local unless -s and DIR)')
     cmds=par.add_subparsers(dest='cmd',required=True)
     cmds.add_parser('fetch',help='download and verify pinned Linux AMD64 frp')

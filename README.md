@@ -15,14 +15,21 @@ Operating the software does not require a paid tunnel provider. Your host, DNS, 
 The Linux x86-64 and ARM64 release archives include the matching frp executables. Download the archive for your architecture and `SHA256SUMS` from the same GitHub release. Verify the selected archive, extract it, then run `./netunnel` from the extracted directory:
 
 ```sh
-# Example: x86-64. On ARM64 substitute netunnel-v0.1.1-linux-arm64.tar.gz.
-grep ' netunnel-v0.1.1-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf netunnel-v0.1.1-linux-x64.tar.gz
-cd netunnel-v0.1.1-linux-x64
+# Example: x86-64. On ARM64 substitute netunnel-v0.1.2-linux-arm64.tar.gz.
+grep ' netunnel-v0.1.2-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf netunnel-v0.1.2-linux-x64.tar.gz
+cd netunnel-v0.1.2-linux-x64
 ./netunnel --help
 ```
 
 These are pre-bundled Linux distributions, not standalone binaries: keep the extracted directory intact and have **Python 3.11+** installed. OpenSSL is also needed for `netunnel init`. No `fetch` is needed for the release archives. The source checkout's automated `fetch` remains Linux x86-64 only.
+
+## Full local dashboard (v0.1.2)
+With **Deno 2** on your PATH, run `./netunnel test --full -p 3300` and open **http://127.0.0.1:3300/**. This works from a source checkout or either unpacked Linux release. Ordinary `netunnel test` needs no Deno.
+
+The full dashboard checks encoded paths, duplicate query parameters and POST bodies, including image and audio fixtures. It measures local HTTP/1.1 latency and WebSocket echo; 1 MiB download/upload checks run only on click. There is no relay hop in this mode. H2, H3, WebRTC and WebTransport need separately configured endpoints and are marked unavailable. Use Ctrl-C to stop or set a duration, e.g. `-t 1min`.
+
+`--full` is loopback-only and rejects `-s`. To publish the **lightweight** test page instead, use `./netunnel test -s RELAY -n demo -p 3300`. This release does not change the relay, its advertised URL or its HTTPS port; use the precise URL the client prints, including any explicit port.
 
 ## Run a local test
 

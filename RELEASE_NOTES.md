@@ -1,3 +1,9 @@
+## v0.1.2
+
+- Add a local full diagnostic dashboard: `./netunnel test --full -p 3300`. Requires Deno 2 on PATH. The dashboard and origin assets are included in both Linux archives.
+- Check URL paths, queries, JSON, image and audio bodies automatically. The real WebSocket echo and HTTP latency run locally; 1 MiB upload/download integrity checks run only on request.
+- This option never creates a public tunnel. No change to public relay routing or ports, and no new public HTTP/3, WebTransport or WebRTC support.
+
 # v0.1.1
 
 - Browser diagnostics: make the Quick synthetic ping, exact-query, 64 KiB download,
