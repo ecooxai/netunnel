@@ -38,6 +38,15 @@ python3 -B quick/test_origin_smoke.py
 python3 -B quick/file_smoke.py
 ```
 
+### Browser compatibility
+
+The synthetic diagnostics use a bounded opt-in for a compatible HTTPS broker.
+It verifies the exact bundled page and known fixture responses, retains the
+sandbox, and exposes only credential-free ping, query, download, and echo.
+Normal guest app responses do not gain CORS permissions. A legacy broker may
+serve only the direct links and CLI checks. Preserve the port printed in the
+URL: the managed Quick listener is 10443, not the unrelated dashboard on 443.
+
 ## Run locally
 
 In two terminals from the repository root:

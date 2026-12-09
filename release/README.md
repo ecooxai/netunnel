@@ -7,8 +7,8 @@ Download the tarball for your machine and `SHA256SUMS` from the [same release](h
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
 # Replace the filename with the one you downloaded. Keep hidden .netunnel/bin in place.
-tar -xzf netunnel-v0.1.0-linux-x64.tar.gz
-cd netunnel-v0.1.0-linux-x64
+tar -xzf netunnel-v0.1.1-linux-x64.tar.gz
+cd netunnel-v0.1.1-linux-x64
 ./netunnel --help
 ./netunnel test -p 3300                  # local diagnostic, not public
 ./netunnel file ./share -p 8000          # serve a selected directory on loopback
@@ -21,18 +21,18 @@ No `netunnel fetch` is necessary. Both architectures bundle their own `frpc` and
 From a clean, audited **public** checkout:
 
 ```sh
-python3 release/build.py --version v0.1.0 --ref HEAD --out /tmp/netunnel-dist
+python3 release/build.py --version v0.1.1 --ref HEAD --out /tmp/netunnel-dist
 cd /tmp/netunnel-dist && sha256sum -c SHA256SUMS
 ```
 
 Smoke each matching archive on a native Linux host (run the following from the source checkout):
 
 ```sh
-python3 release/smoke.py /tmp/netunnel-dist/netunnel-v0.1.0-linux-x64.tar.gz
+python3 release/smoke.py /tmp/netunnel-dist/netunnel-v0.1.1-linux-x64.tar.gz
 # On an ARM64 host:
-python3 release/smoke.py /tmp/netunnel-dist/netunnel-v0.1.0-linux-arm64.tar.gz
+python3 release/smoke.py /tmp/netunnel-dist/netunnel-v0.1.1-linux-arm64.tar.gz
 # Or explicitly emulate the ARM64 transport binaries on x64:
-python3 release/smoke.py /tmp/netunnel-dist/netunnel-v0.1.0-linux-arm64.tar.gz --frp-emulator /path/to/qemu-aarch64-static
+python3 release/smoke.py /tmp/netunnel-dist/netunnel-v0.1.1-linux-arm64.tar.gz --frp-emulator /path/to/qemu-aarch64-static
 ```
 
 The builder reads an explicit allowlist via `git show`, never bundles untracked files, and checks the [upstream v0.72.0](https://github.com/fatedier/frp/releases/tag/v0.72.0) SHA-256 before extracting either executable. Pass `--cache /path` for pre-downloaded upstream archives and an offline build. For bit-for-bit comparison use the same Python/zlib and commit (gzip timestamps, archive ownership, order and modes are normalized). Smoke tests run with a temporary HOME and loopback-only network: help, local file/diagnostic origins, executable versions, and a real frpc → frps TCP round trip. No public lease or deployment is created.

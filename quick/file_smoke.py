@@ -19,6 +19,8 @@ def main():
         (root/"index.html").write_text("FILE_INDEX")
         (root/"nested").mkdir(); (root/"nested"/"index.html").write_text("NESTED_INDEX")
         (root/"noindex").mkdir(); (root/"noindex"/"visible.txt").write_text("NOT_LISTED")
+        (root/"dangling-index").mkdir(); (root/"dangling-index"/"index.html").symlink_to(here/"missing-index")
+        (root/"linked-index").mkdir(); (root/"linked-index"/"index.html").symlink_to(secret)
         uni="café 猫.txt"; (root/uni).write_text("unicode")
         (root/".env").write_text("NO ENV"); (root/".hidden").mkdir(); (root/".hidden"/"x").write_text("NO")
         (root/"demo-credentials.json").write_text("NO SECRET")
@@ -68,7 +70,22 @@ def main():
         try:
             req("GET","/",200,want=b"FILE_INDEX")
             req("GET","/nested/",200,want=b"NESTED_INDEX")
-            req("GET","/noindex/",404,want=b"")
+            need_index=b"No index.html in this directory. Open a known file URL or add index.html.\n"
+            for target in ("/noindex", "/noindex/"):
+                r,payload=req("GET",target,404,want=need_index)
+                assert r.getheader("Content-Type")=="text/plain; charset=utf-8"
+                assert int(r.getheader("Content-Length"))==len(need_index)
+                assert b"visible.txt" not in payload and os.fsencode(root) not in payload
+                r,_=req("HEAD",target,404,want=b"")
+                assert r.getheader("Content-Type")=="text/plain; charset=utf-8"
+                assert int(r.getheader("Content-Length"))==len(need_index)
+            req("GET","/noindex/visible.txt",200,want=b"NOT_LISTED")
+            for target in ("/dangling-index/", "/linked-index/", "/no-such-folder/"):
+                req("GET",target,404,want=b"")
+            (root/"index.html").rename(root/"saved-index.html")
+            try: req("GET","/",404,want=need_index)
+            finally: (root/"saved-index.html").rename(root/"index.html")
+            req("GET","/",200,want=b"FILE_INDEX")
             req("GET","/"+quote(uni)+"?test=1&test=2",200,want=b"unicode")
             r,payload=req("GET","/sample.bin",200,want=data)
             assert hashlib.sha256(payload).digest()==hashlib.sha256(data).digest()

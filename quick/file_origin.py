@@ -12,6 +12,7 @@ from urllib.parse import unquote_to_bytes
 
 MAX_FILE = 64 * 1024 * 1024
 CHUNK = 64 * 1024
+NO_INDEX_MESSAGE = b"No index.html in this directory. Open a known file URL or add index.html.\n"
 MAX_CLIENTS = 16
 DENY = {"authorized_keys", "known_hosts", "id_rsa", "id_ed25519", "id_dsa",
         "id_ecdsa", "netrc", "kubeconfig", "terraform.tfstate", "wallet.dat"}
@@ -135,6 +136,14 @@ class FileHandler(BaseHTTPRequestHandler):
             self.send_header("Allow", "GET, HEAD")
         self.end_headers()
 
+    def no_index(self, head):
+        self.send_response(404)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(NO_INDEX_MESSAGE)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(NO_INDEX_MESSAGE)
+
     def denied_method(self):
         self.empty(405)
     do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_CONNECT = do_TRACE = denied_method
@@ -172,6 +181,9 @@ class FileHandler(BaseHTTPRequestHandler):
                     old = fd
                     try:
                         fd = os.open("index.html", FLAGS | os.O_NONBLOCK, dir_fd=old)
+                    except FileNotFoundError:
+                        fd = None
+                        return self.no_index(head)
                     except BaseException:
                         fd = None
                         raise

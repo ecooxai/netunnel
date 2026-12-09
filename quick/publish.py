@@ -180,11 +180,15 @@ def main(argv=None):
     p.add_argument("-p","--port",required=True,type=port,help="local loopback HTTP port, never port 10000")
     p.add_argument("-t","--time",type=seconds,help="optional fixed duration, e.g. 1h or 1min (default: while connected)")
     p.add_argument("--tls-name",help="explicit DNS SAN to verify when dialing a relay IP literal")
+    p.add_argument("--synthetic-http-test",action="store_true",help=argparse.SUPPRESS)
     a=p.parse_args(argv)
     if a.name is not None and not valid_slug(a.name):p.error("name must be an unreserved lowercase DNS slug, without the qt- prefix")
     try:
         ctl=Public(a.server,a.tls_name)
         ctl.owner_token=for_relay(ctl.host,ctl.port)
+        if a.synthetic_http_test:
+            from fixture_policy import PROFILE
+            ctl.fixture=PROFILE
     except (ValueError,OSError,http.client.HTTPException) as exc:p.error(str(exc))
     print(f"Publishing only 127.0.0.1:{a.port}; anyone with the temporary HTTPS link can visit.",
           file=sys.stderr,flush=True)

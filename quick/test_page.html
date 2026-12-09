@@ -43,23 +43,20 @@ el("commands").textContent=[
   "curl '"+endpoint+"/download' -o netunnel-test.bin",
   "printf 'netunnel-test' | curl --data-binary @- '"+endpoint+"/echo?semi=a;b'"
 ].join("\n");
-if (opaque) {
-  ["ping","query","download","upload"].forEach((id)=>el(id).disabled=true);
-  el("sandbox-note").textContent="This shared page has an opaque browser origin for safety. JavaScript fetch buttons are disabled; use the navigable links or these curl commands.";
-} else {
-  el("sandbox-note").textContent="The buttons work when you open the loopback copy directly. These curl commands also work on a shared HTTP route.";
-}
+el("sandbox-note").textContent=opaque
+  ? "The shared page stays isolated. Its four checks use only credential-free synthetic endpoints; if your relay doesn't support them, use the links or curl commands below."
+  : "The buttons run locally. These curl commands also work on a shared HTTP route.";
 function act(id,target,f) {
   el(id).onclick=async()=>{
     el(id).disabled=true;
     el(target).textContent="Running…";
     try { el(target).textContent=await f(); }
     catch(e) { el(target).textContent="Failed: "+String(e.message); }
-    finally { el(id).disabled=opaque; }
+    finally { el(id).disabled=false; }
   };
 }
 async function checked(path,opts) {
-  const r=await fetch(path,opts);
+  const r=await fetch(endpoint+path,{mode:"cors",credentials:"omit",redirect:"error",cache:"no-store",...opts});
   if (!r.ok) throw new Error("HTTP "+r.status);
   return r;
 }
@@ -83,12 +80,10 @@ act("download","transfer-result",async()=>{
 act("upload","transfer-result",async()=>{
   const start=performance.now();
   const bytes=Uint8Array.from({length:24576},(_,i)=>(i*29+7)&255);
-  const got=await(await checked("/echo",{method:"POST",body:bytes})).json();
+  const got=await(await checked("/echo",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:bytes})).json();
   if (got.bytes!==bytes.length) throw new Error("upload length changed");
-  if (crypto.subtle) {
-    const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),v=>v.toString(16).padStart(2,"0")).join("");
-    if (got.sha256!==hash) throw new Error("upload bytes changed");
-  }
-  return "24 KiB "+(crypto.subtle?"verified":"accepted")+" in "+Math.round(performance.now()-start)+" ms; SHA-256 "+got.sha256;
+  const expected="012df211fdc98f2f953b5b0f23da4e86c0c65e2dab82d15578edc8bd17aa2b7c";
+  if (got.sha256!==expected) throw new Error("upload bytes changed");
+  return "24 KiB verified in "+Math.round(performance.now()-start)+" ms; SHA-256 "+got.sha256;
 });
 </script></body></html>

@@ -75,6 +75,8 @@ class Control:
         if nickname is not None:data["name"]=nickname
         if duration is not LEGACY_DURATION:data["duration_seconds"]=duration
         if replace is not None:data["replace"]=replace
+        fixture=getattr(self,"fixture",None)
+        if fixture is not None:data["fixture"]=fixture
         st,raw=self.rpc("enroll",json.dumps(data,separators=(",",":")).encode())
         if st==409:
             try:capacity=json.loads(raw)
@@ -97,6 +99,8 @@ class Control:
             if capacity.get("error")=="replacement-budget-unavailable":
                 raise EnrollmentDeclined("No replacement certificate or name budget is available. Nothing was stopped.")
             raise EnrollmentDeclined("Relay did not approve a replacement.")
+        if st==400 and fixture is not None:
+            raise EnrollmentDeclined("This relay does not support the isolated browser test profile. Upgrade it or run netunnel test locally.")
         if st==400 and duration is not LEGACY_DURATION:
             raise ValueError("relay rejected the duration request (HTTP 400); upgrade older brokers before using connected or timed tunnels")
         if st!=201:raise ValueError(f"enrollment rejected (HTTP {st})")

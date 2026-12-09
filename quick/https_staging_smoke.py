@@ -36,13 +36,68 @@ def wait_for(fn,process):
     raise ValueError("local Caddy did not become ready")
 
 @contextlib.contextmanager
-def run_caddy(binary,d,ask_port,relay_port,ingress,process_hook=None,strict_ip=False):
+def run_caddy(binary,d,ask_port,relay_port,ingress,process_hook=None,strict_ip=False,fixture=None):
     config=d/"Caddyfile"
     private_peer=(f"header_up {STAGE_CLIENT_IP} {{http.request.remote.host}}" if strict_ip else "")
     common=f"""reverse_proxy 127.0.0.1:{relay_port} {{
         header_up {STAGE_INGRESS} "{ingress}"
         {private_peer}
     }}"""
+    fixture_routes=""
+    if fixture is not None:
+        from fixture_policy import csp
+        authority,root=fixture
+        fixture_routes=f"""
+    @fixture_page {{
+        header Host {authority}
+        method GET HEAD
+        path /
+    }}
+    handle @fixture_page {{
+        header Content-Security-Policy "{csp(authority)}"
+        root * "{root}"
+        rewrite * /test_page.html
+        file_server
+    }}
+    @fixture_options {{
+        header Host {authority}
+        header Origin null
+        header Access-Control-Request-Method POST
+        header_regexp Access-Control-Request-Headers (?i)^content-type$
+        method OPTIONS
+        path /echo
+    }}
+    handle @fixture_options {{
+        header Access-Control-Allow-Origin "null"
+        header Access-Control-Allow-Methods "POST"
+        header Access-Control-Allow-Headers "Content-Type"
+        header Vary "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        respond "" 204
+    }}
+    @fixture_get {{
+        header Host {authority}
+        header Origin null
+        method GET
+        path /ping /query /download
+    }}
+    handle @fixture_get {{
+        header Access-Control-Allow-Origin "null"
+        header Vary "Origin"
+        {common}
+    }}
+    @fixture_post {{
+        header Host {authority}
+        header Origin null
+        header Content-Type application/octet-stream
+        method POST
+        path /echo
+    }}
+    handle @fixture_post {{
+        header Access-Control-Allow-Origin "null"
+        header Vary "Origin"
+        {common}
+    }}
+"""
     lc=f"""{{
     admin off
     auto_https disable_redirects
@@ -65,7 +120,7 @@ https://:{STAGE_PORT} {{
         issuer internal
         on_demand
     }}
-    @visitor header_regexp Host ^{QUICK_ROUTE}[.]dotnet[.]ddnsgeek[.]com:10443$
+    {fixture_routes}\n    @visitor header_regexp Host ^{QUICK_ROUTE}[.]dotnet[.]ddnsgeek[.]com:10443$
     handle @visitor {{
         {common}
     }}

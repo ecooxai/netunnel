@@ -67,6 +67,7 @@ def main(kind,argv):
                 worker.join(a.time)
                 return 0
             opts=["-s",a.server,"-p",str(server.server_port)]
+            if kind=="test":opts.append("--synthetic-http-test")
             if a.name is not None:opts+=["-n",a.name]
             if a.tls_name is not None:opts+=["--tls-name",a.tls_name]
             if a.time is not None:opts+=["-t",f"{a.time}s"]

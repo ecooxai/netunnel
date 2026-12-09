@@ -4,8 +4,10 @@ const {spawn}=require('node:child_process');
 const fs=require('node:fs/promises');
 const os=require('node:os');
 const path=require('node:path');
-const [chromium,url]=process.argv.slice(2);
-if(!chromium||!/^http:\/\/127[.]0[.]0[.]1:[0-9]+\/$/.test(url||'')){
+const [chromium,url,spki]=process.argv.slice(2);
+const httpsHost=/^https:\/\/(qt-[a-z0-9-]+[.]dotnet[.]ddnsgeek[.]com):10443\/$/.exec(url||"");
+const localTLS=httpsHost&&/^[A-Za-z0-9+/]{43}=$/.test(spki||"");
+if(!chromium||(!localTLS&&!/^http:\/\/127[.]0[.]0[.]1:[0-9]+\/$/.test(url||''))){
   console.error('usage: node test_browser.cjs CHROMIUM http://127.0.0.1:PORT/');
   process.exit(2);
 }
@@ -21,7 +23,8 @@ async function run(){
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'netunnel-localbrowser-'));
   const child=spawn(chromium,["--headless","--disable-gpu","--no-first-run","--no-default-browser-check",
     "--disable-background-networking","--no-proxy-server","--remote-debugging-port=0",
-    "--user-data-dir="+dir,"about:blank"],{stdio:'ignore'});
+    "--user-data-dir="+dir,...(localTLS?[("--host-resolver-rules=MAP "+httpsHost[1]+" 127.0.0.1"),
+    "--ignore-certificate-errors-spki-list="+spki]:[]),"about:blank"],{stdio:'ignore'});
   let ws;
   try{
     const port=await wait(async()=>(await fs.readFile(path.join(dir,'DevToolsActivePort'),'utf8')).split('\n')[0],'Chromium DevTools is not ready');
@@ -42,8 +45,18 @@ async function run(){
       });
     }
     const ev=async(expr)=>(await cmd('Runtime.evaluate',{expression:expr,returnByValue:true})).result.value;
+    const httpResults=[];
+    ws.addEventListener("message",(event)=>{
+      const msg=JSON.parse(event.data);
+      if(msg.method==="Network.responseReceived")httpResults.push(msg.params);
+    });
+    if(localTLS)await cmd("Network.enable",{});
     await cmd('Page.navigate',{url});
     await wait(()=>ev('document.title==="Netunnel HTTP Test" && typeof act==="function"'),'fixture page not ready');
+    if(localTLS){
+      const info=await ev('({origin:self.origin,proto:performance.getEntriesByType("navigation")[0]?.nextHopProtocol})');
+      if(info.origin!=="null"||info.proto!=="h2")throw new Error("Expected opaque context over HTTP/2 "+JSON.stringify(info));
+    }
     for(const [button,result,pattern] of [
       ['ping','request-result',/^Ping: \d+ ms/],
       ['query','request-result',/^Matching raw target:/],
@@ -56,6 +69,13 @@ async function run(){
         return pattern.test(v)?v:null;
       },button+' did not verify in Chromium');
       console.log(output);
+      if(localTLS){
+        const path={"/ping":"/ping",ping:"/ping",query:"/query",download:"/download",upload:"/echo"}[button];
+        await wait(()=>{
+          return httpResults.find(e=>e.type==="Fetch" && e.response.protocol==="h2" &&
+            e.response.status===200 && e.response.url.startsWith(url.slice(0,-1)+path));
+        },button+" did not send a verified HTTP/2 request");
+      }
     }
   } finally {
     if(ws)ws.close();

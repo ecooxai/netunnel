@@ -15,10 +15,10 @@ Operating the software does not require a paid tunnel provider. Your host, DNS, 
 The Linux x86-64 and ARM64 release archives include the matching frp executables. Download the archive for your architecture and `SHA256SUMS` from the same GitHub release. Verify the selected archive, extract it, then run `./netunnel` from the extracted directory:
 
 ```sh
-# Example: x86-64. On ARM64 substitute netunnel-v0.1.0-linux-arm64.tar.gz.
-grep ' netunnel-v0.1.0-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf netunnel-v0.1.0-linux-x64.tar.gz
-cd netunnel-v0.1.0-linux-x64
+# Example: x86-64. On ARM64 substitute netunnel-v0.1.1-linux-arm64.tar.gz.
+grep ' netunnel-v0.1.1-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf netunnel-v0.1.1-linux-x64.tar.gz
+cd netunnel-v0.1.1-linux-x64
 ./netunnel --help
 ```
 
@@ -149,6 +149,22 @@ With an updated client and strict Quick broker, the limit is **15 simultaneous t
 If capacity is full, an interactive terminal can show eligible tunnels owned by that installation. Explicitly choose one to replace it; the broker checks ownership and available authorization budget. With no terminal, no eligible tunnel, cancellation, or no selection within **30 seconds**, it exits without changing active routes. An intentionally replaced client exits and does not automatically enroll a replacement. Ordinary recoverable network failures retain the earlier retry behavior.
 
 New exact-name certificate **authorizations** have a separate configurable budget (strict default: **20 per rolling seven days**). This is not a guarantee of CA issuance or another free slot; it does not revoke already eligible active names. Operators can apply lower admission or issuance budgets.
+
+**Browser diagnostics:** The built-in test origin can verify ping, the exact query
+string, a 64 KiB download and a 24 KiB synthetic upload. An HTTPS relay that
+supports the fixture capability grants only the necessary permission for these
+generated checks; ordinary guest pages retain their opaque origin and do not get
+generic CORS or inline-script permission. On older relays, use the readable ping
+and query links or the documented curl commands instead. The file origin never
+generates a directory listing; a permitted directory without `index.html` now
+returns 404 with an explanation.
+
+**Why `:10443`?** The managed Quick relay is serving HTTPS on TCP 10443, so keep
+the port printed in the URL. HTTPS defaults to 443 when no port is specified, and
+the existing dashboard has its own 443 listener there. Moving Quick to 443
+requires a coordinated edge-routing and public-authority change, not simply
+removing the port. A server you operate may choose a different listener under
+its own configuration.
 
 **Operator scope:** the local Quick broker is a private test lab. A public deployment needs its own compatible edge, separate enrollment and guest routing, durable lease/certificate limits, appropriate browser isolation, trusted certificate issuance, and monitoring/rollback. This repository does not provide a portable one-command public Quick server installer. Use the native procedure above for a reproducible operator-managed relay.
 

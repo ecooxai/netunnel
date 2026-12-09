@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 
+from fixture_policy import PROFILE,PAGE_SHA,csp as fixture_csp,wire as fixture_wire
 from staging import (CLOSE_POLL,HEARTBEAT_IDLE,LEGACY_DURATION,MAX_EXPLICIT_DURATION,
                      MAX_STAGE_TTL,QUICK_ROUTE,READY_PATH,STAGE_CONTROL,STAGE_CONTROLS,STAGE_CSP,
                      OWNER_SELECT_SECONDS,STAGE_CLIENT_IP,STAGE_INGRESS,STAGE_OWNER,STAGE_PORT,
@@ -76,6 +77,8 @@ class Lease:
     rolling_limit: bool=False
     owner: bytes | None=None
     selection: str | None=None
+    fixture: bool=False
+    fixture_confirmed: bool=False
     remaining: int=MAX_REQUESTS
     online: bool=False
     job: Job=None
@@ -145,7 +148,7 @@ class Relay(http.server.ThreadingHTTPServer):
         for k,q in list(self.enrolls.items()):
             while q and q[0]+WINDOW<=now:q.popleft()
             if not q:del self.enrolls[k]
-    def enroll(self,peer,nickname=None,origin_hint=None,duration=LEGACY_DURATION,owner=None,replace=None):
+    def enroll(self,peer,nickname=None,origin_hint=None,duration=LEGACY_DURATION,owner=None,replace=None,fixture=False):
         rolling=duration is not LEGACY_DURATION
         if rolling and (self.stage_secret is None or (duration is not None and
                         (type(duration) is not int or not 1<=duration<=MAX_EXPLICIT_DURATION))):
@@ -211,7 +214,7 @@ class Relay(http.server.ThreadingHTTPServer):
             deadline=None if effective is None else now+effective
             self.leases[label]=Lease(hashlib.sha256(token.encode()).digest(),peer,deadline,now,
                                      now+HEARTBEAT_IDLE,rolling,owner,
-                                     secrets.token_hex(16) if owner is not None else None)
+                                     secrets.token_hex(16) if owner is not None else None,fixture)
             protocol="https" if self.stage_secret else "http"
             return {"route":label,"token":token,"ttl_seconds":effective,
                     "url":f"{protocol}://{label}.{self.zone}:{self.external_port}/"}
@@ -227,13 +230,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.request.settimeout(5)
         super().setup()
     def log_message(self,*args): pass
-    def reply(self,status,data=b"",kind="text/plain"):
+    def reply(self,status,data=b"",kind="text/plain",*,policy=None,cors=False,preflight=False):
         self.send_response(status)
         self.send_header("Cache-Control","no-store")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("X-Content-Type-Options","nosniff")
         if self.server.stage_secret is not None:
-            self.send_header("Content-Security-Policy",STAGE_CSP)
+            self.send_header("Content-Security-Policy",policy or STAGE_CSP)
+        if policy or cors:
+            self.send_header("X-Netunnel-Synthetic-Fixture",PROFILE)
+        if cors:
+            self.send_header("Access-Control-Allow-Origin","null")
+            if preflight:
+                self.send_header("Access-Control-Allow-Methods","POST")
+                self.send_header("Access-Control-Allow-Headers","Content-Type")
+                self.send_header("Vary","Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+            else:self.send_header("Vary","Origin")
         if status not in NO_BODY:
             self.send_header("Content-Type",kind)
             self.send_header("Content-Length",str(len(data)))
@@ -258,7 +270,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:self.route()
         except sqlite3.Error:self.problem(503)
         except (OSError,TimeoutError):pass
-    do_GET=do_HEAD=do_POST=exchange
+    do_GET=do_HEAD=do_POST=do_OPTIONS=exchange
     def route(self):
         hosts=self.headers.get_all("Host",[])
         if len(hosts)!=1 or sum(len(k)+len(v)+4 for k,v in self.headers.items())>MAX_HEADER:
@@ -298,6 +310,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if ready:self.reply(200,b"netunnel-quick-ready\n")
             else:self.problem(404)
             return
+        with self.server.lock:
+            staged=self.server.get(label)
+            fixture_claim=bool(self.server.stage_secret and staged and staged.fixture)
+            synthetic=bool(fixture_claim and staged.fixture_confirmed)
+        if self.command=="OPTIONS":
+            if not synthetic:
+                self.problem(501);return
+            if (target!="/echo" or self.headers.get_all("Origin",[])!=["null"]
+                or self.headers.get_all("Access-Control-Request-Method",[])!=["POST"]
+                or [x.lower() for x in self.headers.get_all("Access-Control-Request-Headers",[])]!=["content-type"]
+                or self.headers.get_all("Access-Control-Request-Private-Network",[])):
+                self.problem(403);return
+            if self.read_body(0)!=b"":return
+            self.reply(204,cors=True,preflight=True)
+            return
         data=self.read_body(MAX_REQ)
         if data is None:return
         if self.command in ("GET","HEAD") and data:
@@ -305,6 +332,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         content_type=self.headers.get("Content-Type","")
         if content_type and not MIME.fullmatch(content_type):
             self.problem(415);return
+        allowed_output=fixture_wire(self.command,target,data) if synthetic else None
+        origins=self.headers.get_all("Origin",[])
+        if allowed_output and origins and (origins!=["null"] or
+                                           (self.command=="POST" and content_type!="application/octet-stream")):
+            self.problem(403);return
+        wants_cors=bool(allowed_output and origins==["null"])
         with self.server.lock:
             lease=self.server.get(label)
             now=self.server.clock()
@@ -332,7 +365,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             reply=job.reply if current is lease else None
             if lease.job is job:lease.job=None
         if reply is None:self.problem(504);return
-        self.reply(*reply)
+        # Never authorize a cross-origin response from arbitrary tenant bytes.
+        # Only our specific, pure fixture replies can obtain this CORS grant.
+        policy=None
+        if fixture_claim and self.command=="GET" and target=="/":
+            verified=(reply[0]==200 and reply[2]=="text/html; charset=utf-8"
+                      and hashlib.sha256(reply[1]).hexdigest()==PAGE_SHA)
+            with self.server.lock:
+                active=self.server.get(label)
+                if active is lease:
+                    active.fixture_confirmed=verified
+                    if verified:policy=fixture_csp(hosts[0])
+        if wants_cors and reply!=(200,allowed_output[1],allowed_output[0]):
+            self.problem(502);return
+        self.reply(*reply,policy=policy,cors=wants_cors)
     def control(self,target,identity):
         if self.headers.get("Origin") is not None:
             self.problem(403);return
@@ -357,7 +403,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.problem(403);return
             try:
                 params=json.loads(raw,object_pairs_hook=no_duplicates)
-                if not isinstance(params,dict) or set(params)-{"name","port","duration_seconds","replace"} or (params and not self.server.stage_secret):
+                if not isinstance(params,dict) or set(params)-{"name","port","duration_seconds","replace","fixture"} or (params and not self.server.stage_secret):
                     raise ValueError()
                 name,port=params.get("name"),params.get("port")
                 duration=params.get("duration_seconds",LEGACY_DURATION)
@@ -365,6 +411,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         type(duration) is not int or not 1<=duration<=MAX_EXPLICIT_DURATION):raise ValueError()
                 if "name" in params and not valid_slug(name):raise ValueError()
                 if "port" in params and (type(port) is not int or not 1<=port<=65535 or port==10000):raise ValueError()
+                fixture=params.get("fixture")
+                if "fixture" in params and fixture!=PROFILE:raise ValueError()
                 replace=params.get("replace")
                 if "replace" in params and (not isinstance(replace,dict) or set(replace)!={"id","offer"}
                    or not all(isinstance(x,str) and JOB_ID.fullmatch(x) for x in replace.values())):raise ValueError()
@@ -372,7 +420,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.problem(400);return
             if replace is not None and owner is None:
                 self.problem(403);return
-            try:assigned=self.server.enroll(identity,name,port,duration,owner,replace)
+            try:assigned=self.server.enroll(identity,name,port,duration,owner,replace,fixture==PROFILE)
             except sqlite3.Error:
                 self.problem(503);return
             if assigned:
