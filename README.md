@@ -10,6 +10,20 @@ Netunnel forwards a service on a private machine through a gateway you operate. 
 
 Operating the software does not require a paid tunnel provider. Your host, DNS, or network provider may still charge you.
 
+## Install on Linux
+
+The Linux x86-64 and ARM64 release archives include the matching frp executables. Download the archive for your architecture and `SHA256SUMS` from the same GitHub release. Verify the selected archive, extract it, then run `./netunnel` from the extracted directory:
+
+```sh
+# Example: x86-64. On ARM64 substitute netunnel-v0.1.0-linux-arm64.tar.gz.
+grep ' netunnel-v0.1.0-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf netunnel-v0.1.0-linux-x64.tar.gz
+cd netunnel-v0.1.0-linux-x64
+./netunnel --help
+```
+
+These are pre-bundled Linux distributions, not standalone binaries: keep the extracted directory intact and have **Python 3.11+** installed. OpenSSL is also needed for `netunnel init`. No `fetch` is needed for the release archives. The source checkout's automated `fetch` remains Linux x86-64 only.
+
 ## Run a local test
 
 From the project checkout, use Python 3.11 or newer. Native relay setup also needs OpenSSL; automatic frp downloads are available for Linux amd64.
@@ -35,7 +49,7 @@ This walkthrough maps `https://demo.example.net/` to an app on the **client** at
 
 ### 1. Install and provision a route
 
-On both machines, run from the same version of the project checkout:
+On both machines, use the same Netunnel version. With a release archive, the transport is already bundled. With a source checkout, run:
 
 ```sh
 ./netunnel fetch
@@ -126,7 +140,15 @@ The client syntax below requires an existing, compatible Quick HTTPS broker. Put
 
 Run one invocation at a time for a given local port. `-n` requests a label; the broker allocates the actual unique guest hostname. The client prints the verified URL once ready. Keep its foreground process running. A current broker keeps an untimed lease while authenticated control polling remains active; `-t` sets a fixed elapsed limit from successful enrollment (up to 24 hours). Transient errors retry after about five seconds, preserving the same URL while the lease is valid. An expired lease may receive a different URL within the remaining duration, not a deadline reset. Ctrl-C attempts to close the lease; a lost client is reclaimed by the heartbeat idle window. Older brokers do not implement these updated lifetime rules.
 
-Quick is intentionally **limited HTTP**, not native H3, arbitrary TCP/UDP, WebSocket, WebRTC, or WebTransport. The public guest pages run in an opaque sandbox without normal same-origin storage or cookies. The staged broker allows bodies up to 32 KiB per request and 256 KiB per response, one in-flight visitor request per lease, and up to eight active leases globally. Updated leases are limited to eight visitor requests per second and 30 per rolling 120 seconds. A 15-second authenticated-heartbeat idle window reclaims a lost client. Enrollment and certificate authorization have additional limits; these defaults are not a production capacity promise. `file -s` requires an explicit, reviewed subdirectory and rejects whole home/root and other sensitive trees. A public guest URL is not authentication. Never expose a management endpoint or an arbitrary home, project, or temporary directory.
+Quick is intentionally **limited HTTP**, not native H3, arbitrary TCP/UDP, WebSocket, WebRTC, or WebTransport. The public guest pages run in an opaque sandbox without normal same-origin storage or cookies. The staged broker allows bodies up to 32 KiB per request and 256 KiB per response, one in-flight visitor request per lease, and capped concurrent admission. Updated leases are limited to eight visitor requests per second and 30 per rolling 120 seconds. A 15-second authenticated-heartbeat idle window reclaims a lost client. Enrollment and certificate authorization have additional limits; these defaults are not a production capacity promise. `file -s` requires an explicit, reviewed subdirectory and rejects whole home/root and other sensitive trees. A public guest URL is not authentication. Never expose a management endpoint or an arbitrary home, project, or temporary directory.
+
+### At capacity
+
+With an updated client and strict Quick broker, the limit is **15 simultaneous tunnels per verified client IP**, not 15 new signups per hour. The operator also sets a shared total cap of **1–15**; it can be lower, so 15 slots are not guaranteed to any one user. An IP is a rate-limit signal, **not** ownership. The client uses an installation-specific credential to prove which active tunnels it owns.
+
+If capacity is full, an interactive terminal can show eligible tunnels owned by that installation. Explicitly choose one to replace it; the broker checks ownership and available authorization budget. With no terminal, no eligible tunnel, cancellation, or no selection within **30 seconds**, it exits without changing active routes. An intentionally replaced client exits and does not automatically enroll a replacement. Ordinary recoverable network failures retain the earlier retry behavior.
+
+New exact-name certificate **authorizations** have a separate configurable budget (strict default: **20 per rolling seven days**). This is not a guarantee of CA issuance or another free slot; it does not revoke already eligible active names. Operators can apply lower admission or issuance budgets.
 
 **Operator scope:** the local Quick broker is a private test lab. A public deployment needs its own compatible edge, separate enrollment and guest routing, durable lease/certificate limits, appropriate browser isolation, trusted certificate issuance, and monitoring/rollback. This repository does not provide a portable one-command public Quick server installer. Use the native procedure above for a reproducible operator-managed relay.
 

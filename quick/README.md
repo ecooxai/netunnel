@@ -29,7 +29,7 @@ Do not add `-s` unless the selected data may be public and the updated relay is 
 
 The local listener still binds loopback. The relay issues a temporary public HTTPS URL; anyone who has that URL can reach the exposed content. For `file`, public mode requires an explicit directory and refuses the home directory, its parents, filesystem root, hidden directories and sensitive system trees. Choose a reviewed subdirectory containing **only** intended public files. The Quick relay limits each response to **256 KiB**, regardless of the larger local file-server cap.
 
-The public Quick page is sandboxed for stateless HTTP content. It is not a general proxy for sites that need cookies, browser origin storage, same-origin API fetches or WebSocket. The public test page provides direct links and curl examples where its fetch buttons cannot operate within the opaque sandbox. **No H3, WebRTC or WebTransport support is established by these fixtures**; those are separate from the Rubyfull dashboard's native visitor transport tests. The subcommands and a local staged Quick HTTPS test were verified in isolation; the planned next public certificate-grant check has not been verified yet.
+The public Quick page is sandboxed for stateless HTTP content. It is not a general proxy for sites that need cookies, browser origin storage, same-origin API fetches or WebSocket. The public test page provides direct links and curl examples where its fetch buttons cannot operate within the opaque sandbox. **No H3, WebRTC or WebTransport support is established by these fixtures**; those are separate from the native dashboard transport tests. Test these fixture commands in isolation before exposing them through an operator-controlled edge.
 
 Test commands:
 
@@ -125,7 +125,7 @@ For a disposable test, set up a private ledger directory, then run the broker:
 
 The gate is disabled unless all three Ask options are given. The explicit
 suffix above authorizes only server-allocated `qt-<32-lowercase-hex>.dotnet.ddnsgeek.com`
-names, not the apex, `rubytest`, the enrollment name or a wildcard. Use a
+names, not the apex, the enrollment name or a wildcard. Use a
 separate cookie-safe hosting zone in a public deployment. The development
 client still prints a loopback URL; its label is also the label checked by the
 gate. Test the active lease at:
@@ -141,8 +141,9 @@ The lifecycle and limits are:
   while the same authenticated lease is still active. It refuses an expired
   lease. An edge can still have a cached certificate for an expired name; the
   HTTP data plane must check current lease ownership before forwarding content.
-- The budget allows only two distinct newly approved names across each rolling
-  hour and four in each rolling 24 hours. Same-name repeats during an eligible
+- The explicitly shared loopback lab uses two distinct newly approved names per
+  rolling hour and four per rolling 24 hours. Strict direct-IP deployments have
+  a separate configurable budget, by default 20 new authorizations per seven days. Same-name repeats during an eligible
   lease don't consume another grant. Authorization charges the budget even if
   Caddy/ACME later fails. This limits authorizations for distinct names, not all
   CA requests, same-name retries, orders, or issuance outside this broker. Keep
@@ -229,17 +230,26 @@ An isolated broker process for the staging relay uses:
     python3 -B quick/relay.py --port 18482 \
       --ask-port 18483 --ask-zone dotnet.ddnsgeek.com \
       --ask-db /owner-only/quick/ledger.sqlite3 --staging-https \
-      --ingress-secret-file /owner-only/quick/ingress --lease-ttl 600
+      --ingress-secret-file /owner-only/quick/ingress --lease-ttl 600 \
+      --require-client-ip --ip-key-file /owner-only/quick/ip-key --max-active 15 \
+      --cert-limit 20 --cert-window-days 7
 
 The `--lease-ttl` option sets the **legacy** lease deadline (at most ten minutes in staging, two-minute default; the default loopback lab is capped at two minutes). It does not change the updated client's requested duration or heartbeat idle detection. An operator can end a whole staging run earlier; client duration does not override that boundary. The edge-to-broker
 secret is separate from the temporary per-lease bearer. Keep it out of Caddy
 configuration and admin JSON; use the operator's private edge bridge or
 protected transport to attach it, replacing any caller-provided value.
-No forwarded caller-IP headers are trusted: clients behind one edge share
-the conservative per-peer active-session and enrollment limits. Staging also
-caps all newly allocated names at eight per rolling hour and 24 per rolling
-day in the same SQLite transaction that reserves each name; distinct
-certificate approvals have the separate lower limits above. A duration-aware
+Do not trust forwarding headers submitted by a client. An exact TLS edge control
+route must overwrite `X-Netunnel-Quick-Client-IP` with the direct TCP/UDP peer
+address before the authenticated local bridge. Strict mode requires a separate
+private, durable IP HMAC key. It supports up to 15 concurrent tunnels per
+canonical IP and 15 total; this is not a 15/hour signup quota. Certificate
+authorizations and global allocation throttles are separate. Explicit
+`--shared-loopback-quota` is for isolated tests only.
+At capacity, the compact client can show only that local identity's eligible
+running tunnels, not others sharing the same IP. An explicit selection may
+replace one lease if there is certificate budget. No selection within 30
+seconds, invalid selection or Ctrl-C keeps existing tunnels running. Use
+ordinary Ctrl-C to stop a client you started. A duration-aware
 lease permits up to eight visitor requests per second and 30 per rolling
 120 seconds; legacy finite clients keep the original 30-request total.
 

@@ -20,7 +20,7 @@ from caddy_ask import Ask,Ledger
 from client import Control,LoopbackTLS,forward
 from relay import LOOP,Relay
 from smoke import BODY,Origin,TARGET,send,serving
-from staging import (QUICK_ROUTE,READY_PATH,STAGE_CONTROL,STAGE_CSP,STAGE_INGRESS,
+from staging import (QUICK_ROUTE,READY_PATH,STAGE_CLIENT_IP,STAGE_CONTROL,STAGE_CSP,STAGE_INGRESS,
                      STAGE_LEGACY_CONTROL,STAGE_PORT,STAGE_ZONE)
 
 def available(p):
@@ -36,10 +36,12 @@ def wait_for(fn,process):
     raise ValueError("local Caddy did not become ready")
 
 @contextlib.contextmanager
-def run_caddy(binary,d,ask_port,relay_port,ingress,process_hook=None):
+def run_caddy(binary,d,ask_port,relay_port,ingress,process_hook=None,strict_ip=False):
     config=d/"Caddyfile"
+    private_peer=(f"header_up {STAGE_CLIENT_IP} {{http.request.remote.host}}" if strict_ip else "")
     common=f"""reverse_proxy 127.0.0.1:{relay_port} {{
         header_up {STAGE_INGRESS} "{ingress}"
+        {private_peer}
     }}"""
     lc=f"""{{
     admin off
@@ -147,14 +149,19 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--caddy",required=True)
     parser.add_argument("--chromium",help="optional headless CSP rendering proof")
+    parser.add_argument("--strict-ip",action="store_true",help="verify strict direct-peer IP markers from real Caddy")
     a=parser.parse_args()
     if available(STAGE_PORT):raise SystemExit("localhost:10443 is already listening; refusing to alter it")
     with tempfile.TemporaryDirectory(prefix="quick-https-staging-") as work:
-        d=Path(work);ledger=Ledger(d/"ledger.sqlite3");ingress=secrets.token_urlsafe(32)
-        with serving(Relay(0,ttl=20,ledger=ledger,stage_secret=ingress)) as relay, \
+        d=Path(work)
+        ledger=(Ledger(d/"ledger.sqlite3",cert_limit=20,cert_window_days=7) if a.strict_ip
+                else Ledger(d/"ledger.sqlite3"))
+        ingress=secrets.token_urlsafe(32)
+        digest_key=secrets.token_bytes(32) if a.strict_ip else None
+        with serving(Relay(0,ttl=20,ledger=ledger,stage_secret=ingress,ip_key=digest_key,max_active=2)) as relay, \
              serving(Ask(0,relay,STAGE_ZONE)) as ask, \
              serving(http.server.ThreadingHTTPServer((LOOP,0),Fixture)) as origin, \
-             run_caddy(a.caddy,d,ask.server_port,relay.server_port,ingress) as ca:
+             run_caddy(a.caddy,d,ask.server_port,relay.server_port,ingress,strict_ip=a.strict_ip) as ca:
             p=origin.server_port
             duplicates=(f"POST /v1/enroll HTTP/1.1\r\nHost: {STAGE_CONTROL}:{STAGE_PORT}\r\n"
                         f"Host: {STAGE_LEGACY_CONTROL}:{STAGE_PORT}\r\n{STAGE_INGRESS}: {ingress}\r\n"
@@ -215,8 +222,13 @@ def main():
                     assert oldroute=="qt-demo-2" and oldurl==f"https://qt-demo-2.{STAGE_ZONE}:{STAGE_PORT}/"
                 finally:second.close()
                 assert https(ca,STAGE_CONTROL,"/v1/enroll","POST",b"{}",
-                             {"Content-Type":"application/json","X-Forwarded-For":"198.51.100.8"})[0]==429
+                             {"Content-Type":"application/json","X-Forwarded-For":"198.51.100.8",
+                              STAGE_CLIENT_IP:"198.51.100.8"})[0]==429
                 print("PASS guest/control isolation and aggregate quotas survive forwarded-IP spoofing")
+                if a.strict_ip:
+                    with ledger.connection() as conn:
+                        assert conn.execute("SELECT count(DISTINCT client_key),count(*) FROM signup_ip").fetchone()==(1,2)
+                    print("PASS Caddy peer marker overrides both invented IP headers; two grants charged to one authenticated source")
                 if a.chromium:browser(a.chromium,ca,guest,d)
                 with relay.lock:
                     relay.leases[route].deadline=time.monotonic()-1

@@ -12,7 +12,7 @@ import time
 from relay import (ASSIGNMENT,CREDENTIAL,ENROLL,JOB_ID,LOOP,MAX_JSON,MAX_REQ,MAX_RESP,
                    MIME,SAFE_PATH,TTL,ZONE,payload)
 from staging import (CLOSE_POLL,LEGACY_DURATION,MAX_EXPLICIT_DURATION,MAX_STAGE_TTL,
-                     STAGE_CONTROL,STAGE_PORT,STAGE_ZONE,valid_slug)
+                     STAGE_CONTROL,STAGE_OWNER,STAGE_PORT,STAGE_ZONE,valid_slug)
 
 def port(value):
     n=int(value)
@@ -55,6 +55,8 @@ class Control:
         headers={"Host":f"{self.host}:{self.port}","Content-Type":"application/json"}
         if route:headers["X-Quick-Route"]=route
         if token:headers["Authorization"]="Bearer "+token
+        owner=getattr(self,"owner_token",None)
+        if operation=="enroll" and owner:headers[STAGE_OWNER]=owner
         self.conn.request("POST","/v1/"+operation,body,headers)
         result=self.conn.getresponse()
         if 300<=result.status<=399:
@@ -67,12 +69,34 @@ class Control:
     def end_lease(self,route,token):
         st,_=self.rpc("poll",CLOSE_POLL,route,token)
         return st in (204,401,410)
-    def enrollment(self,local_port=None,nickname=None,duration=LEGACY_DURATION):
+    def enrollment(self,local_port=None,nickname=None,duration=LEGACY_DURATION,replace=None):
         data={}
         if local_port is not None:data["port"]=local_port
         if nickname is not None:data["name"]=nickname
         if duration is not LEGACY_DURATION:data["duration_seconds"]=duration
+        if replace is not None:data["replace"]=replace
         st,raw=self.rpc("enroll",json.dumps(data,separators=(",",":")).encode())
+        if st==409:
+            try:capacity=json.loads(raw)
+            except ValueError:raise EnrollmentDeclined("invalid relay capacity reply") from None
+            if not isinstance(capacity,dict):raise EnrollmentDeclined("invalid relay capacity reply")
+            if capacity.get("error")=="active-limit":
+                opts=capacity.get("choices")
+                offer=capacity.get("offer")
+                if (not isinstance(opts,list) or len(opts)>15
+                    or any(not isinstance(x,dict) or set(x)!={"name","id"}
+                           or not isinstance(x["name"],str) or not ASSIGNMENT.fullmatch(x["name"])
+                           or not isinstance(x["id"],str) or not JOB_ID.fullmatch(x["id"]) for x in opts)
+                    or len({x["id"] for x in opts})!=len(opts)
+                    or (opts and (not isinstance(offer,str) or not JOB_ID.fullmatch(offer)))
+                    or (not opts and offer is not None)):
+                    raise EnrollmentDeclined("invalid relay capacity reply")
+                raise ActiveLimit(opts,offer)
+            if capacity.get("error")=="selection-unavailable":
+                raise EnrollmentDeclined("That tunnel selection expired or is unavailable. Nothing was stopped.")
+            if capacity.get("error")=="replacement-budget-unavailable":
+                raise EnrollmentDeclined("No replacement certificate or name budget is available. Nothing was stopped.")
+            raise EnrollmentDeclined("Relay did not approve a replacement.")
         if st==400 and duration is not LEGACY_DURATION:
             raise ValueError("relay rejected the duration request (HTTP 400); upgrade older brokers before using connected or timed tunnels")
         if st!=201:raise ValueError(f"enrollment rejected (HTTP {st})")
@@ -164,6 +188,18 @@ def run(ctl,local):
     print(f"{url} ({kind}; expires in {ttl}s)",flush=True)
     forward(ctl,local,route,token,ttl)
 
+class EnrollmentDeclined(ValueError):
+    """A deliberate terminal decision about enrollment."""
+
+class ActiveLimit(EnrollmentDeclined):
+    def __init__(self,options,offer):
+        self.options=options
+        self.offer=offer
+        super().__init__("Running tunnel limit reached")
+
+class LeaseRevoked(ValueError):
+    """An existing owner intentionally stopped this lease."""
+
 class LeaseGone(ValueError):
     """Server confirms that this lease no longer exists."""
 
@@ -184,6 +220,7 @@ def forward(ctl,local,route,token,ttl,stop_event=None,*,absolute_deadline=None,
         if st==410:
             if reconnect:raise LeaseGone("relay no longer holds this tunnel (HTTP 410)")
             return
+        if st==423:raise LeaseRevoked("Tunnel intentionally stopped by its owner. It will not reopen.")
         if st==204:
             if on_poll:on_poll()
             time.sleep(.15);continue
@@ -194,6 +231,7 @@ def forward(ctl,local,route,token,ttl,stop_event=None,*,absolute_deadline=None,
         if st==410:
             if reconnect:raise LeaseGone("relay no longer holds this tunnel (HTTP 410)")
             return
+        if st==423:raise LeaseRevoked("Tunnel intentionally stopped by its owner. It will not reopen.")
         if st not in (204,409):raise ValueError(f"relay reply failed (HTTP {st})")
         if on_poll:on_poll()
 

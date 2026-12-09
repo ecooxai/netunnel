@@ -1,6 +1,7 @@
 """Private exact-name Caddy permission gate for the loopback Quick lab."""
 import contextlib
 import http.server
+import hmac
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,10 @@ PER_HOUR=2
 PER_DAY=4
 ALLOC_PER_HOUR=8
 ALLOC_PER_DAY=24
+STRICT_ALLOC_PER_HOUR=120
+STRICT_ALLOC_PER_DAY=480
+STRICT_CERT_LIMIT=20
+STRICT_CERT_WINDOW_DAYS=7
 LABEL=re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 ROUTE=QUICK_ROUTE
 
@@ -28,8 +33,14 @@ def validated_zone(name):
     return name
 
 class Ledger:
-    """One durable row per assigned origin, never recycled. No secret/visitor data."""
-    def __init__(self,filename):
+    """Durable origin names, approvals and short-lived pseudonymous signup counts."""
+    def __init__(self,filename,cert_limit=None,cert_window_days=None):
+        if (cert_limit is None)!=(cert_window_days is None):
+            raise ValueError("certificate limit and window must be configured together")
+        if cert_limit is not None and (not 1<=cert_limit<=40 or not 1<=cert_window_days<=30):
+            raise ValueError("certificate policy must be 1..40 approvals across 1..30 rolling days")
+        self.cert_windows=((cert_window_days*DAY,cert_limit),) if cert_limit is not None else (
+            (HOUR,PER_HOUR),(DAY,PER_DAY))
         raw=Path(filename).expanduser().absolute()
         folder=raw.parent.resolve(strict=True)
         info=folder.stat()
@@ -51,6 +62,12 @@ class Ledger:
             conn.execute("CREATE INDEX IF NOT EXISTS approval_time ON names(approved)")
             conn.execute("CREATE INDEX IF NOT EXISTS allocation_time ON names(reserved_at)")
             conn.execute("CREATE TABLE IF NOT EXISTS families (stem TEXT PRIMARY KEY, serial INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS signup_ip (client_key BLOB NOT NULL, admitted INTEGER NOT NULL)")
+            conn.execute("CREATE INDEX IF NOT EXISTS signup_per_client ON signup_ip(client_key,admitted)")
+            conn.execute("CREATE INDEX IF NOT EXISTS signup_prune_time ON signup_ip(admitted)")
+            conn.execute("CREATE TABLE IF NOT EXISTS quota_metadata (name TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS intentional_revocations "
+                         "(label TEXT PRIMARY KEY,proof BLOB NOT NULL,revoked_at INTEGER NOT NULL)")
     @contextlib.contextmanager
     def connection(self):
         conn=sqlite3.connect(str(self.dbpath),timeout=.25)
@@ -60,14 +77,34 @@ class Ledger:
     def reserve(self,label):
         with self.connection() as conn:
             return conn.execute("INSERT OR IGNORE INTO names(label) VALUES (?)",(label,)).rowcount==1
-    def allocate(self,*,stems=None,named=None,now=None):
-        """Serialize quota and name consumption in one durable transaction."""
-        now=int(time.time()) if now is None else now
+    def bind_ip_key(self,fingerprint):
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            for window,budget in ((HOUR,ALLOC_PER_HOUR),(DAY,ALLOC_PER_DAY)):
+            prior=conn.execute("SELECT value FROM quota_metadata WHERE name='ip-key-id-v1'").fetchone()
+            if prior is not None and prior[0]!=fingerprint:
+                raise ValueError("IP quota key differs from the key bound to the existing ledger")
+            conn.execute("INSERT OR IGNORE INTO quota_metadata(name,value) VALUES ('ip-key-id-v1',?)",(fingerprint,))
+    def prune_ips(self,now=None):
+        now=int(time.time()) if now is None else now
+        with self.connection() as conn:
+            conn.execute("DELETE FROM signup_ip WHERE admitted<=?",(now-HOUR,))
+    def cert_capacity(self,conn,now):
+        return all(conn.execute("SELECT count(*) FROM names WHERE approved>?",(now-window,)).fetchone()[0]<budget
+                   for window,budget in self.cert_windows)
+    def allocate(self,*,stems=None,named=None,now=None,strict=False,revocation=None):
+        """Reserve a unique name and, only for a replacement, atomically reserve CA and revoke."""
+        now=int(time.time()) if now is None else now
+        if revocation is not None and (not re.fullmatch(ROUTE,revocation[0])
+                                   or not isinstance(revocation[1],bytes) or len(revocation[1])!=32):
+            raise ValueError("invalid replacement proof")
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            allocations=((HOUR,STRICT_ALLOC_PER_HOUR),(DAY,STRICT_ALLOC_PER_DAY)) if strict else (
+                         (HOUR,ALLOC_PER_HOUR),(DAY,ALLOC_PER_DAY))
+            for window,budget in allocations:
                 used,=conn.execute("SELECT count(*) FROM names WHERE reserved_at>?",(now-window,)).fetchone()
                 if used>=budget:return None
+            if revocation is not None and not self.cert_capacity(conn,now):return None
             if named:
                 saved=conn.execute("SELECT serial FROM families WHERE stem=?",(named,)).fetchone()
                 start=saved[0] if saved else 1
@@ -75,13 +112,20 @@ class Ledger:
             else:candidates=((label,0) for label in stems)
             for label,serial in candidates:
                 if not re.fullmatch(ROUTE,label):return None
-                if conn.execute("INSERT OR IGNORE INTO names(label,reserved_at) VALUES (?,?)",
-                                (label,now)).rowcount:
+                if conn.execute("INSERT OR IGNORE INTO names(label,reserved_at,approved) VALUES (?,?,?)",
+                                (label,now,now if revocation is not None else None)).rowcount:
                     if named:
                         conn.execute("INSERT INTO families(stem,serial) VALUES (?,?) "
                                      "ON CONFLICT(stem) DO UPDATE SET serial=excluded.serial",(named,serial+1))
+                    if revocation is not None:
+                        conn.execute("INSERT INTO intentional_revocations(label,proof,revoked_at) VALUES (?,?,?)",
+                                     (*revocation,now))
                     return label
             return None
+    def was_revoked(self,label,proof):
+        with self.connection() as conn:
+            row=conn.execute("SELECT proof FROM intentional_revocations WHERE label=?",(label,)).fetchone()
+        return bool(row and hmac.compare_digest(row[0],proof))
     def authorize(self,label,now=None,allow_new=True):
         now=int(time.time()) if now is None else now
         with self.connection() as conn:
@@ -90,9 +134,7 @@ class Ledger:
             if row is None:return False
             if row[0] is not None:return True
             if not allow_new:return False
-            for window,budget in ((HOUR,PER_HOUR),(DAY,PER_DAY)):
-                used,=conn.execute("SELECT count(*) FROM names WHERE approved>?",(now-window,)).fetchone()
-                if used>=budget:return False
+            if not self.cert_capacity(conn,now):return False
             return conn.execute("UPDATE names SET approved=? WHERE label=? AND approved IS NULL",
                                 (now,label)).rowcount==1
 

@@ -55,7 +55,7 @@ def main():
              serving(Ask(0,broker,STAGE_ZONE)) as gate, \
              serving(http.server.ThreadingHTTPServer((LOOP,0),Counting)) as origin, \
              run_caddy(a.caddy,d,gate.server_port,broker.server_port,ingress,process_hook=caddy.append) as ca:
-            env=dict(os.environ,SSL_CERT_FILE=str(ca))
+            env=dict(os.environ,SSL_CERT_FILE=str(ca),XDG_CONFIG_HOME=str(d/"owner-config"))
             host_args=(["-s",f"127.0.0.1:{STAGE_PORT}","--tls-name",STAGE_CONTROL]
                        if a.dial_ip else ["-s",STAGE_CONTROL])
             cmd=[sys.executable,"-B","-c",BOOT,str(ROOT/"netunnel"),*host_args,

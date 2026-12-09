@@ -1,4 +1,7 @@
 """Explicit fixed-target HTTPS staging choices; no arbitrary URL or origin."""
+import hashlib
+import hmac
+import ipaddress
 import os
 import re
 import stat
@@ -9,6 +12,10 @@ STAGE_LEGACY_CONTROL="t."+STAGE_ZONE
 STAGE_CONTROLS=frozenset((STAGE_CONTROL,STAGE_LEGACY_CONTROL))
 STAGE_PORT=10443
 STAGE_INGRESS="X-Netunnel-Quick-Ingress"
+STAGE_CLIENT_IP="X-Netunnel-Quick-Client-IP"
+STAGE_OWNER="X-Netunnel-Quick-Owner"
+OWNER_SELECT_SECONDS=30
+STRICT_PER_IP_ACTIVE=15
 STAGE_CSP="sandbox allow-scripts"
 READY_PATH="/__netunnel_quick_ready"
 MAX_STAGE_TTL=600
@@ -37,3 +44,25 @@ def ingress_secret(path):
             raise ValueError("ingress secret must be one 43-character base64url token")
         return value
     finally:os.close(fd)
+
+
+def peer_key(value,key):
+    """Canonicalize the trusted direct peer; never persist the raw IP."""
+    if not isinstance(value,str) or len(value)>45 or "%" in value or value.strip()!=value:
+        raise ValueError("invalid private client identity")
+    try:addr=ipaddress.ip_address(value)
+    except ValueError:raise ValueError("invalid private client identity") from None
+    if isinstance(addr,ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr=addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_multicast or str(addr)=="255.255.255.255":
+        raise ValueError("invalid private client identity")
+    return hmac.digest(key,b"netunnel-quick-ip-v1\x00"+addr.packed,"sha256")
+
+def key_id(key):
+    return hashlib.sha256(b"netunnel-quick-ip-ledger-v1\x00"+key).hexdigest()
+
+
+def owner_digest(owner,key):
+    if not isinstance(owner,str) or not VALUE.fullmatch(owner):
+        raise ValueError("invalid owner credential")
+    return hmac.digest(key,b"netunnel-quick-owner-v1\x00"+owner.encode("ascii"),"sha256")

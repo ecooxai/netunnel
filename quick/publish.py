@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import ipaddress
 import math
+import os
 import re
 import secrets
 import socket
@@ -11,7 +12,8 @@ import ssl
 import sys
 import time
 
-from client import Control,LeaseGone,forward,port
+from client import ActiveLimit,Control,EnrollmentDeclined,LeaseGone,LeaseRevoked,forward,port
+from owner import for_relay,selection
 from staging import MAX_EXPLICIT_DURATION,READY_PATH,STAGE_CONTROLS,STAGE_PORT,STAGE_ZONE,valid_slug
 
 DURATION=re.compile(r"([1-9][0-9]{0,5})(s|sec|m|min|h|hr)")
@@ -79,24 +81,40 @@ def ready(host,edge_port):
 RETRY_SECONDS=5.0
 
 def supervise(ctl,local,nickname,duration,*,clock=time.monotonic,sleep=time.sleep,
-              drive=forward,probe=ready,announce=None,report=None,on_close=None):
+              drive=forward,probe=ready,announce=None,report=None,on_close=None,
+              one_enrollment=False,choose=None):
     """Hold a lease across broken control connections; replace only on confirmed 410."""
     if announce is None:announce=lambda url:print(url,flush=True)
     if report is None:report=lambda detail:print(detail,file=sys.stderr,flush=True)
     deadline=None
     active=None
+    attempted=False
     announced=None
     try:
         while deadline is None or clock()<deadline:
             detail=None
             try:
                 if active is None:
+                    if one_enrollment and attempted:
+                        report("Single-enrollment test mode: already attempted enrollment; not resubmitting.")
+                        return 1
                     offered=duration if deadline is None else math.floor(deadline-clock())
                     if offered is not None and offered<=0:
                         if deadline is not None:sleep(max(0,deadline-clock()))
                         break
                     enrolling_at=clock()
-                    active=ctl.enrollment(local_port=local,nickname=nickname,duration=offered)
+                    attempted=True
+                    try:active=ctl.enrollment(local_port=local,nickname=nickname,duration=offered)
+                    except ActiveLimit as capacity:
+                        if one_enrollment or choose is None:
+                            report("Tunnel limit reached; not replacing a running tunnel.")
+                            return 1
+                        selected=choose(capacity.options,capacity.offer)
+                        if selected is None:return 1
+                        try:active=ctl.enrollment(local_port=local,nickname=nickname,duration=offered,replace=selected)
+                        except (ValueError,OSError,http.client.HTTPException) as exc:
+                            report(f"{exc} The replacement was not retried.")
+                            return 1
                     # The broker starts its timer at registration; the start
                     # of the successful request is a conservative client-side
                     # upper bound that never extends that first reservation.
@@ -121,10 +139,23 @@ def supervise(ctl,local,nickname,duration,*,clock=time.monotonic,sleep=time.slee
                     if not announced:report("Requested time elapsed before a verified guest URL became ready.")
                     break
                 detail="Control polling ended unexpectedly"
+            except LeaseRevoked as exc:
+                active=None
+                report(str(exc))
+                return 1
+            except EnrollmentDeclined as exc:
+                report(str(exc))
+                return 1
             except LeaseGone as exc:
                 active=None
+                if one_enrollment:
+                    report(f"{exc}. Single-enrollment test mode: not requesting a new URL.")
+                    return 1
                 detail=f"{exc}; will request a new URL"
             except (ValueError,OSError,http.client.HTTPException) as exc:
+                if one_enrollment and active is None:
+                    report(f"{exc}. Single-enrollment test mode: not resubmitting enrollment.")
+                    return 1
                 detail=str(exc)
             if detail is not None:
                 ctl.close()
@@ -151,7 +182,9 @@ def main(argv=None):
     p.add_argument("--tls-name",help="explicit DNS SAN to verify when dialing a relay IP literal")
     a=p.parse_args(argv)
     if a.name is not None and not valid_slug(a.name):p.error("name must be an unreserved lowercase DNS slug, without the qt- prefix")
-    try:ctl=Public(a.server,a.tls_name)
+    try:
+        ctl=Public(a.server,a.tls_name)
+        ctl.owner_token=for_relay(ctl.host,ctl.port)
     except (ValueError,OSError,http.client.HTTPException) as exc:p.error(str(exc))
     print(f"Publishing only 127.0.0.1:{a.port}; anyone with the temporary HTTPS link can visit.",
           file=sys.stderr,flush=True)
@@ -163,7 +196,12 @@ def main(argv=None):
                 end.conn.timeout=2
                 end.end_lease(route,token)
             finally:end.close()
-    try:return supervise(ctl,a.port,a.name,a.time,on_close=end_lease)
+    # Internal smoke runners can consume at most one grant, even if the
+    # first enrollment reply is lost after the broker committed the name.
+    one_enrollment=os.environ.get("NETUNNEL_QUICK_NO_REENROLL")=="1"
+    try:return supervise(ctl,a.port,a.name,a.time,on_close=end_lease,
+                         one_enrollment=one_enrollment,
+                         choose=lambda choices,offer:selection(choices,offer,sys.stdin,sys.stderr))
     except KeyboardInterrupt:return 0
 
 if __name__=="__main__":sys.exit(main())

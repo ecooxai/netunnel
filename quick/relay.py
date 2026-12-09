@@ -17,13 +17,15 @@ import time
 
 from staging import (CLOSE_POLL,HEARTBEAT_IDLE,LEGACY_DURATION,MAX_EXPLICIT_DURATION,
                      MAX_STAGE_TTL,QUICK_ROUTE,READY_PATH,STAGE_CONTROL,STAGE_CONTROLS,STAGE_CSP,
-                     STAGE_INGRESS,STAGE_PORT,STAGE_ZONE,VALUE,ingress_secret,valid_slug)
+                     OWNER_SELECT_SECONDS,STAGE_CLIENT_IP,STAGE_INGRESS,STAGE_OWNER,STAGE_PORT,
+                     STAGE_ZONE,STRICT_PER_IP_ACTIVE,VALUE,ingress_secret,key_id,owner_digest,
+                     peer_key,valid_slug)
 
 LOOP="127.0.0.1"
 ZONE="quick.localhost"
 ENROLL="enroll."+ZONE
 TTL=120
-MAX_SESSIONS=8
+MAX_SESSIONS=STRICT_PER_IP_ACTIVE
 PER_IP=2
 ENROLL_LIMIT=4
 WINDOW=30
@@ -67,11 +69,13 @@ class Job:
 @dataclasses.dataclass
 class Lease:
     digest: bytes
-    peer: str
+    peer: str | bytes
     deadline: float | None
     started: float
     idle_deadline: float
     rolling_limit: bool=False
+    owner: bytes | None=None
+    selection: str | None=None
     remaining: int=MAX_REQUESTS
     online: bool=False
     job: Job=None
@@ -81,13 +85,24 @@ class Lease:
 class Relay(http.server.ThreadingHTTPServer):
     request_queue_size=16
     daemon_threads=True
-    def __init__(self,port,ttl=TTL,ledger=None,stage_secret=None,clock=time.monotonic):
+    def __init__(self,port,ttl=TTL,ledger=None,stage_secret=None,clock=time.monotonic,
+                 ip_key=None,max_active=MAX_SESSIONS):
         if port==10000 or not 0<=port<=65535: raise ValueError("invalid or reserved listen port")
         if not 1<=ttl<=(MAX_STAGE_TTL if stage_secret else TTL): raise ValueError("invalid pilot TTL")
         if stage_secret is not None and (ledger is None or not VALUE.fullmatch(stage_secret)):
             raise ValueError("HTTPS staging requires an issuance ledger and valid ingress secret")
+        if type(max_active) is not int or not 1<=max_active<=MAX_SESSIONS:
+            raise ValueError("invalid total active session cap")
+        if ip_key is not None:
+            if not stage_secret or not isinstance(ip_key,bytes) or len(ip_key)<32:
+                raise ValueError("client IP quota requires private staging and a strong stable key")
+            ledger.bind_ip_key(key_id(ip_key))
+            ledger.prune_ips()
         super().__init__((LOOP,port),Handler)
         self.ttl=ttl
+        self.ip_key=ip_key
+        self.max_active=max_active
+        self.next_prune=clock()+300
         self.clock=clock
         self.ledger=ledger
         self.stage_secret=stage_secret
@@ -96,6 +111,7 @@ class Relay(http.server.ThreadingHTTPServer):
         self.external_port=STAGE_PORT if stage_secret is not None else self.server_port
         self.used_labels=set()
         self.leases={}
+        self.offers={}
         self.enrolls=collections.defaultdict(collections.deque)
         self.lock=threading.Lock()
         self.slots=threading.BoundedSemaphore(MAX_WORKERS)
@@ -109,7 +125,14 @@ class Relay(http.server.ThreadingHTTPServer):
         try:super().process_request_thread(request,address)
         finally:self.slots.release()
     def service_actions(self):
-        with self.lock:self.cleanup(self.clock())
+        now=self.clock()
+        with self.lock:self.cleanup(now)
+        if self.ip_key is not None and now>=self.next_prune:
+            self.next_prune=now+300
+            # Periodic privacy cleanup is best-effort here; allocation always
+            # prunes atomically and denies signup on an unavailable ledger.
+            try:self.ledger.prune_ips()
+            except sqlite3.Error:pass
     def drop(self,label):
         lease=self.leases.pop(label,None)
         if lease and lease.job:lease.job.ready.set()
@@ -117,10 +140,12 @@ class Relay(http.server.ThreadingHTTPServer):
         for label,l in list(self.leases.items()):
             if l.idle_deadline<=now or (l.deadline is not None and l.deadline<=now):
                 self.drop(label)
+        for claimant,offer in list(self.offers.items()):
+            if offer[0]<=now:del self.offers[claimant]
         for k,q in list(self.enrolls.items()):
             while q and q[0]+WINDOW<=now:q.popleft()
             if not q:del self.enrolls[k]
-    def enroll(self,peer,nickname=None,origin_hint=None,duration=LEGACY_DURATION):
+    def enroll(self,peer,nickname=None,origin_hint=None,duration=LEGACY_DURATION,owner=None,replace=None):
         rolling=duration is not LEGACY_DURATION
         if rolling and (self.stage_secret is None or (duration is not None and
                         (type(duration) is not int or not 1<=duration<=MAX_EXPLICIT_DURATION))):
@@ -128,29 +153,65 @@ class Relay(http.server.ThreadingHTTPServer):
         effective=self.ttl if not rolling else duration
         with self.lock:
             now=self.clock();self.cleanup(now)
-            if len(self.enrolls)>=MAX_WORKERS and peer not in self.enrolls:return None
-            q=self.enrolls[peer]
-            if len(q)>=ENROLL_LIMIT or len(self.leases)>=MAX_SESSIONS or sum(l.peer==peer for l in self.leases.values())>=PER_IP:
-                return None
+            strict=self.ip_key is not None
+            if strict and (not isinstance(peer,bytes) or len(peer)!=32):
+                raise ValueError("invalid private quota key")
+            per_limit=STRICT_PER_IP_ACTIVE if strict else PER_IP
+            mine=sum(l.peer==peer for l in self.leases.values())>=per_limit
+            full=mine or len(self.leases)>=self.max_active
+            claimant=(owner,peer)
+            options={}
+            if full and owner is not None:
+                options={l.selection:label for label,l in self.leases.items()
+                         if l.owner is not None and hmac.compare_digest(l.owner,owner)
+                         and l.selection and l.online and (not mine or l.peer==peer)}
+            chosen=None
+            if replace is not None:
+                held=self.offers.get(claimant)
+                ref=replace["id"]
+                if (not owner or not held or ref not in held[2] or ref not in options
+                    or not hmac.compare_digest(held[1],replace["offer"])):
+                    return {"error":"selection-unavailable"}
+                chosen=options[ref]
+            elif full:
+                if owner is None:return None
+                if options and (claimant in self.offers or len(self.offers)<64):
+                    with self.ledger.connection() as conn:
+                        ca_ok=self.ledger.cert_capacity(conn,int(time.time()))
+                    if not ca_ok:return {"error":"replacement-budget-unavailable"}
+                    offer=secrets.token_hex(16)
+                    self.offers[claimant]=(now+OWNER_SELECT_SECONDS,offer,frozenset(options))
+                    choices=[{"name":label,"id":ref} for ref,label in sorted(options.items(),key=lambda x:x[1])]
+                    return {"error":"active-limit","offer":offer,"choices":choices}
+                return {"error":"active-limit","offer":None,"choices":[]}
+            if not strict:
+                if len(self.enrolls)>=MAX_WORKERS and peer not in self.enrolls:return None
+                q=self.enrolls[peer]
+                if len(q)>=ENROLL_LIMIT:return None
+            revocation=(chosen,self.leases[chosen].digest) if chosen is not None else None
             if self.ledger is not None:
                 if nickname:
-                    label=self.ledger.allocate(named="qt-"+nickname)
+                    label=self.ledger.allocate(named="qt-"+nickname,strict=strict,revocation=revocation)
                 else:
                     values=(f"qt-{origin_hint}-{secrets.token_hex(12)}" if origin_hint else
                             "qt-"+secrets.token_hex(16) for _ in range(8))
-                    label=self.ledger.allocate(stems=values)
-                if label is None:return None
+                    label=self.ledger.allocate(stems=values,strict=strict,revocation=revocation)
+                if label is None:
+                    return {"error":"replacement-budget-unavailable"} if chosen is not None else None
             else:
                 for _ in range(8):
                     label="qt-"+secrets.token_hex(16)
                     if label not in self.used_labels:
                         self.used_labels.add(label);break
                 else:return None
+            if chosen is not None:
+                self.drop(chosen);self.offers.pop(claimant,None)
             token=secrets.token_urlsafe(32)
-            q.append(now)
+            if not strict:q.append(now)
             deadline=None if effective is None else now+effective
             self.leases[label]=Lease(hashlib.sha256(token.encode()).digest(),peer,deadline,now,
-                                     now+HEARTBEAT_IDLE,rolling)
+                                     now+HEARTBEAT_IDLE,rolling,owner,
+                                     secrets.token_hex(16) if owner is not None else None)
             protocol="https" if self.stage_secret else "http"
             return {"route":label,"token":token,"ttl_seconds":effective,
                     "url":f"{protocol}://{label}.{self.zone}:{self.external_port}/"}
@@ -195,6 +256,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return data
     def exchange(self):
         try:self.route()
+        except sqlite3.Error:self.problem(503)
         except (OSError,TimeoutError):pass
     do_GET=do_HEAD=do_POST=exchange
     def route(self):
@@ -217,7 +279,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(parts)!=3 or not SAFE_PATH.fullmatch(target) or "#" in target or "\\" in target:
             self.problem(400);return
         if host in self.server.control_hosts:
-            self.control(target);return
+            identity=self.client_address[0]
+            if self.server.ip_key is not None:
+                marks=self.headers.get_all(STAGE_CLIENT_IP,[])
+                if len(marks)!=1:self.problem(403);return
+                try:identity=peer_key(marks[0],self.server.ip_key)
+                except ValueError:self.problem(403);return
+            self.control(target,identity);return
         label,dot,suffix=host.partition(".")
         if suffix!=self.server.zone or not ASSIGNMENT.fullmatch(label) or target.startswith("/v1/"):
             self.problem(404);return
@@ -265,7 +333,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if lease.job is job:lease.job=None
         if reply is None:self.problem(504);return
         self.reply(*reply)
-    def control(self,target):
+    def control(self,target,identity):
         if self.headers.get("Origin") is not None:
             self.problem(403);return
         if self.command!="POST":
@@ -273,13 +341,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if target=="/v1/enroll":
             if self.headers.get("Content-Type")!="application/json":
                 self.problem(415);return
-            raw=self.read_body(256 if self.server.stage_secret else 2)
+            raw=self.read_body(384 if self.server.stage_secret else 2)
             if raw is None:return
             if self.headers.get("Authorization") is not None:
                 self.problem(400);return
+            owners=self.headers.get_all(STAGE_OWNER,[])
+            owner=None
+            if owners:
+                if len(owners)!=1 or not self.server.stage_secret:
+                    self.problem(403);return
+                try:
+                    secret=self.server.ip_key or self.server.stage_secret.encode("ascii")
+                    owner=owner_digest(owners[0],secret)
+                except ValueError:
+                    self.problem(403);return
             try:
                 params=json.loads(raw,object_pairs_hook=no_duplicates)
-                if not isinstance(params,dict) or set(params)-{"name","port","duration_seconds"} or (params and not self.server.stage_secret):
+                if not isinstance(params,dict) or set(params)-{"name","port","duration_seconds","replace"} or (params and not self.server.stage_secret):
                     raise ValueError()
                 name,port=params.get("name"),params.get("port")
                 duration=params.get("duration_seconds",LEGACY_DURATION)
@@ -287,12 +365,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         type(duration) is not int or not 1<=duration<=MAX_EXPLICIT_DURATION):raise ValueError()
                 if "name" in params and not valid_slug(name):raise ValueError()
                 if "port" in params and (type(port) is not int or not 1<=port<=65535 or port==10000):raise ValueError()
+                replace=params.get("replace")
+                if "replace" in params and (not isinstance(replace,dict) or set(replace)!={"id","offer"}
+                   or not all(isinstance(x,str) and JOB_ID.fullmatch(x) for x in replace.values())):raise ValueError()
             except (ValueError,Duplicate,TypeError,RecursionError):
                 self.problem(400);return
-            try:assigned=self.server.enroll(self.client_address[0],name,port,duration)
+            if replace is not None and owner is None:
+                self.problem(403);return
+            try:assigned=self.server.enroll(identity,name,port,duration,owner,replace)
             except sqlite3.Error:
                 self.problem(503);return
-            if assigned:self.jsonreply(201,assigned)
+            if assigned:
+                if "error" in assigned:self.jsonreply(409,assigned)
+                else:self.jsonreply(201,assigned)
             else:self.problem(429)
             return
         if target not in ("/v1/poll","/v1/reply"):
@@ -308,7 +393,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         digest=hashlib.sha256(key.encode()).digest()
         def match():
             l=self.server.get(label)
-            if l is None:return None,410
+            if l is None:
+                if self.server.ledger is not None and self.server.ledger.was_revoked(label,digest):return None,423
+                return None,410
             if not hmac.compare_digest(l.digest,digest):return None,401
             return l,0
         with self.server.lock:
@@ -365,6 +452,13 @@ def main():
     p.add_argument("--lease-ttl",type=int,default=TTL,help="lease in seconds (up to 600 for HTTPS staging)")
     p.add_argument("--staging-https",action="store_true",help="use pre-approved TLS staging authority through local Caddy")
     p.add_argument("--ingress-secret-file",help="owner-only file containing the shared Caddy-to-broker token")
+    policy=p.add_mutually_exclusive_group()
+    policy.add_argument("--require-client-ip",action="store_true",help="require authenticated direct-peer marker from the private edge")
+    policy.add_argument("--shared-loopback-quota",action="store_true",help="isolated lab only; conservative shared loopback cap")
+    p.add_argument("--ip-key-file",help="persistent owner-only signup HMAC key, separate from ingress secret")
+    p.add_argument("--cert-limit",type=int,help="maximum distinct certificate approvals in the rolling CA window (strict default 20)")
+    p.add_argument("--cert-window-days",type=int,help="length of the rolling certificate approval window (strict default 7)")
+    p.add_argument("--max-active",type=int,default=MAX_SESSIONS,help="total active tunnels, between 1 and 15")
     a=p.parse_args()
     opts=(a.ask_port,a.ask_zone,a.ask_db)
     if any(val is not None for val in opts) and not all(val is not None for val in opts):
@@ -373,19 +467,37 @@ def main():
         p.error("--staging-https and --ingress-secret-file must be supplied together")
     if a.staging_https and (a.ask_zone!=STAGE_ZONE or a.ask_port is None):
         p.error("--staging-https requires the private Caddy gate and fixed staging zone")
+    if a.require_client_ip!=bool(a.ip_key_file):
+        p.error("--require-client-ip and --ip-key-file must be supplied together")
+    if a.staging_https!=bool(a.require_client_ip or a.shared_loopback_quota):
+        p.error("--staging-https requires explicit --require-client-ip (or --shared-loopback-quota for an isolated lab)")
+    if not 1<=a.max_active<=MAX_SESSIONS:p.error("max-active outside 1..15")
     if not 1<=a.lease_ttl<=(MAX_STAGE_TTL if a.staging_https else TTL):p.error("lease exceeds allowed TTL")
-    ledger=secret=None
+    if a.ask_port is None and (a.cert_limit is not None or a.cert_window_days is not None):
+        p.error("certificate limits require a private Ask listener and ledger")
+    ledger=secret=ip_key=None
     if a.ask_port is not None:
         if not 1024<=a.ask_port<=65535 or a.ask_port in (10000,a.port):
             p.error("ask port must be a distinct, unreserved port in 1024..65535")
-        from caddy_ask import Ask,Ledger,validated_zone
+        from caddy_ask import Ask,Ledger,STRICT_CERT_LIMIT,STRICT_CERT_WINDOW_DAYS,validated_zone
         try:
             validated_zone(a.ask_zone)
-            ledger=Ledger(a.ask_db)
+            ca_limit,ca_days=a.cert_limit,a.cert_window_days
+            if a.require_client_ip or ca_limit is not None or ca_days is not None:
+                if ca_limit is None:ca_limit=STRICT_CERT_LIMIT
+                if ca_days is None:ca_days=STRICT_CERT_WINDOW_DAYS
+            ledger=Ledger(a.ask_db,cert_limit=ca_limit,cert_window_days=ca_days)
             if a.staging_https:secret=ingress_secret(a.ingress_secret_file)
+            if a.require_client_ip:
+                raw=ingress_secret(a.ip_key_file)
+                if secrets.compare_digest(secret,raw):raise ValueError("IP quota key must be distinct from ingress secret")
+                ip_key=raw.encode("ascii")
         except (OSError,ValueError,sqlite3.Error) as exc:p.error(str(exc))
     with contextlib.ExitStack() as owned:
-        server=owned.enter_context(Relay(a.port,ttl=a.lease_ttl,ledger=ledger,stage_secret=secret))
+        try:
+            server=owned.enter_context(Relay(a.port,ttl=a.lease_ttl,ledger=ledger,stage_secret=secret,
+                                             ip_key=ip_key,max_active=a.max_active))
+        except (OSError,ValueError,sqlite3.Error) as exc:p.error(str(exc))
         if ledger is not None:
             ask=owned.enter_context(Ask(a.ask_port,server,a.ask_zone))
             t=threading.Thread(target=ask.serve_forever,daemon=True);t.start()
