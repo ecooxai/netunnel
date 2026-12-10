@@ -38,7 +38,7 @@ For an app you own that already accepts WebSocket connections at `ws://127.0.0.1
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'websockets==15.0.1'
+python -m pip install 'websockets==17.4'
 ./netunnel -s relay.example.net -n chat -p 3000 --ws-path /ws
 ```
 

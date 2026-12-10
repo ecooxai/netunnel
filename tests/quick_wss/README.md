@@ -1,6 +1,6 @@
 # Isolated Quick WSS acceptance
 
-These tests run locally on Linux. They do not enroll at a public relay, use a public CA, change DNS, or modify the system trust store. TCP 10443 on loopback must be free. Use Python 3.11+ with the WS dependency installed, Deno 2, Node.js 22+, Chromium, Caddy (with the Caddyfile adapter and internal issuer), OpenSSL and NSS certutil.
+These tests run locally on Linux. They do not enroll at a public relay, use a public CA, change DNS, or modify the system trust store. TCP 10443 on loopback must be free. Use Python 3.11+ with websockets 17.4 installed, Deno 2, Node.js 22+, Chromium, Caddy (with the Caddyfile adapter and internal issuer), OpenSSL and NSS certutil.
 
 From the repository root, with the Python environment active:
 

@@ -25,10 +25,10 @@ def dependency():
     # Both the optional dependency and its sync protocol API are version-pinned.
     try:
         import websockets
-        if websockets.__version__ != "15.0.1":
+        if websockets.__version__ != "17.4":
             raise ImportError()
     except ImportError:
-        raise ValueError("Quick WS requires websockets==15.0.1 in this Python environment") from None
+        raise ValueError("Quick WS requires websockets==17.4 in this Python environment") from None
 
 
 def path_ok(path):
@@ -203,7 +203,9 @@ class OriginSession:
         if self.conn and self.budget.until()+TEARDOWN<=time.monotonic():self.finish(1001)
     def request(self,msg):
         from websockets.exceptions import WebSocketException
-        from websockets.sync.client import connect,ClientConnection
+        from websockets.client import ClientProtocol
+        from websockets.sync.client import ClientConnection
+        from websockets.uri import parse_uri
         sid=msg.get("sid")
         if not isinstance(sid,str) or not SID.fullmatch(sid) or not path_ok(self.path):
             raise ValueError("invalid WS job")
@@ -218,21 +220,23 @@ class OriginSession:
             if (org is not None and org not in (self.guest,self.origin)) or not protocols_valid(subs):
                 raise ValueError("unapproved origin or subprotocol")
             self.finish()
-            # Pin a socket to the CLI-selected loopback port. No proxy, redirects,
-            # forwarded cookies, credentials, extensions or user-selected address.
+            # Use a single protocol handshake on a pinned socket. The high-level
+            # websockets.connect() may follow redirects and open another dial.
+            uri=parse_uri(f"ws://localhost:{self.local}"+target)
+            protocol=ClientProtocol(uri,origin=org,subprotocols=subs or None,max_size=MAX_MESSAGE)
             sock=socket.create_connection(("127.0.0.1",self.local),timeout=2)
-            # The 2 s timeout is for the TCP dial only. websockets doesn't
-            # reset an explicitly supplied plain socket; leaving it set makes
-            # healthy idle connections fail on the background reader thread.
+            # The dial deadline is separate from the opening handshake / data idle.
             sock.settimeout(None)
+            conn=None
             try:
-                self.conn=connect(f"ws://localhost:{self.local}"+target,sock=sock,proxy=None,
-                                  origin=org,subprotocols=subs or None,compression=None,
-                                  ping_interval=None,open_timeout=2,close_timeout=.75,
-                                  max_queue=4,max_size=MAX_MESSAGE,create_connection=guarded(ClientConnection))
+                conn=guarded(ClientConnection)(sock,protocol,ping_interval=None,
+                                               close_timeout=.75,max_queue=4)
+                conn.handshake(user_agent_header=None,timeout=2)
             except BaseException:
-                sock.close()
+                if conn:conn.close_socket()
+                else:sock.close()
                 raise
+            self.conn=conn
             self.sid=sid
             self.budget=Budget()
             self.watch=Watch(self.conn.socket,self.budget)
