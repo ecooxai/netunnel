@@ -54,10 +54,11 @@ https://*.dotnet.ddnsgeek.com:10443 {
 			header_down -Clear-Site-Data
 			header_down -Service-Worker-Allowed
 			header_down -Refresh
-			header_down -Access-Control-Allow-Origin
+			# The paired UDS adapter reconstructs the opaque CSP and any
+			# synthetic-only CORS from a verified fixture, never a guest header.
+			header_down -X-Netunnel-Synthetic-Fixture
 			header_down -Access-Control-Allow-Credentials
 			header_down Cache-Control "no-store"
-			header_down Content-Security-Policy "sandbox allow-scripts; default-src 'self' data:; worker-src 'none'; child-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
 			header_down Cross-Origin-Opener-Policy "same-origin"
 			header_down X-Content-Type-Options "nosniff"
 			header_down Referrer-Policy "no-referrer"
