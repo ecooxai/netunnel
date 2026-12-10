@@ -58,6 +58,7 @@ else:
             self.send_error(404)
         def log_message(self,*args):pass
     class Origin(http.server.BaseHTTPRequestHandler):
+        protocol_version="HTTP/1.1"
         def do_GET(self):
             self.send_response(302)
             self.send_header("Location",f"ws://127.0.0.1:{destination.server_port}/other")
