@@ -8,3 +8,9 @@
 For local full-dashboard changes, run `python3 -B quick/full_test_smoke.py --chromium /path/to/chromium` with Deno 2 and Node 22+ installed. Do not publish the full local fixture or claim native relay protocols from loopback checks.
 
 For Quick WebSocket changes, exercise the matched broker, UDS adapter and client in an isolated TLS setup. Run `python3 quick/websocket_policy_smoke.py` and see `tests/quick_wss/` for the two browser fixtures. Keep authentication on all lease controls and do not silently open a public WebSocket endpoint for an existing HTTP-only lease.
+
+## Required pre-push and pre-release protocol gate
+
+Before **every GitHub push or release**, create a test web app tunnel and test WSS, WebRTC, HTTP/3, HTTP/2, and WebTransport. Keep the throwaway tunnel separate from production services and close it after 12 hours; arrange its timed cleanup before publishing. Record the tunnel, expiry, actual negotiated protocols and results, rather than inferring them from an HTTP status, browser feature flag or configuration.
+
+Quick is not the native multi-protocol dashboard. Cover a Quick WebSocket change with a matched broker/client/ingress integration test. Use an operator-authorized managed profile for the independent public five-protocol test; report the two test modes separately. Never claim all five protocols for a Quick lease. If you cannot provision or verify the required test safely, hold the push/release and report the blocker.
