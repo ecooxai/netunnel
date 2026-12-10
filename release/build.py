@@ -24,7 +24,7 @@ SOURCE = (
     'netunnel', 'netunnel_io.py', 'README.md', 'THIRD_PARTY.md', 'LICENSES/frp-Apache-2.0.txt',
     'release/README.md', 'quick/README.md', 'quick/caddy_ask.py', 'quick/client.py',
     'quick/file_origin.py', 'quick/fixture_policy.py', 'quick/local_mode.py', 'quick/owner.py', 'quick/publish.py',
-    'quick/relay.py', 'quick/staging.py', 'quick/test_origin.py', 'quick/test_page.html',
+    'quick/relay.py', 'quick/websocket_mode.py', 'quick/staging.py', 'quick/test_origin.py', 'quick/test_page.html',
     'quick/full_test.py', 'demo/origin/main.ts', 'demo/public/index.html', 'demo/public/app.js', 'demo/public/style.css',
     'demo/deploy/quick-uds-ingress.py', 'demo/deploy/quick-individual-uds.Caddyfile',
     'demo/deploy/quick-apex-add.caddy', 'deploy/Netunnel.Caddyfile',

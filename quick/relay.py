@@ -14,6 +14,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import websocket_mode as ws
 
 from fixture_policy import PROFILE,PAGE_SHA,csp as fixture_csp,wire as fixture_wire
 from staging import (CLOSE_POLL,HEARTBEAT_IDLE,LEGACY_DURATION,MAX_EXPLICIT_DURATION,
@@ -80,6 +81,10 @@ class Lease:
     fixture: bool=False
     fixture_confirmed: bool=False
     remaining: int=MAX_REQUESTS
+    ws_path: str=None
+    ws_origin: str=None
+    ws_sid: str=None
+    ws_job: Job=None
     online: bool=False
     job: Job=None
     ingress: collections.deque=dataclasses.field(default_factory=collections.deque)
@@ -118,6 +123,7 @@ class Relay(http.server.ThreadingHTTPServer):
         self.enrolls=collections.defaultdict(collections.deque)
         self.lock=threading.Lock()
         self.slots=threading.BoundedSemaphore(MAX_WORKERS)
+        self.ws_slots=threading.BoundedSemaphore(4)
     def process_request(self,request,address):
         if not self.slots.acquire(blocking=False):
             request.close(); return
@@ -139,6 +145,7 @@ class Relay(http.server.ThreadingHTTPServer):
     def drop(self,label):
         lease=self.leases.pop(label,None)
         if lease and lease.job:lease.job.ready.set()
+        if lease and lease.ws_job:lease.ws_job.ready.set()
     def cleanup(self,now):
         for label,l in list(self.leases.items()):
             if l.idle_deadline<=now or (l.deadline is not None and l.deadline<=now):
@@ -148,7 +155,7 @@ class Relay(http.server.ThreadingHTTPServer):
         for k,q in list(self.enrolls.items()):
             while q and q[0]+WINDOW<=now:q.popleft()
             if not q:del self.enrolls[k]
-    def enroll(self,peer,nickname=None,origin_hint=None,duration=LEGACY_DURATION,owner=None,replace=None,fixture=False):
+    def enroll(self,peer,nickname=None,origin_hint=None,duration=LEGACY_DURATION,owner=None,replace=None,fixture=False,ws_path=None,ws_origin=None):
         rolling=duration is not LEGACY_DURATION
         if rolling and (self.stage_secret is None or (duration is not None and
                         (type(duration) is not int or not 1<=duration<=MAX_EXPLICIT_DURATION))):
@@ -215,6 +222,8 @@ class Relay(http.server.ThreadingHTTPServer):
             self.leases[label]=Lease(hashlib.sha256(token.encode()).digest(),peer,deadline,now,
                                      now+HEARTBEAT_IDLE,rolling,owner,
                                      secrets.token_hex(16) if owner is not None else None,fixture)
+            self.leases[label].ws_path=ws_path
+            self.leases[label].ws_origin=ws_origin
             protocol="https" if self.stage_secret else "http"
             return {"route":label,"token":token,"ttl_seconds":effective,
                     "url":f"{protocol}://{label}.{self.zone}:{self.external_port}/"}
@@ -314,6 +323,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             staged=self.server.get(label)
             fixture_claim=bool(self.server.stage_secret and staged and staged.fixture)
             synthetic=bool(fixture_claim and staged.fixture_confirmed)
+        if self.headers.get("Upgrade") is not None or self.headers.get("Sec-WebSocket-Key") is not None:
+            return self.upgrade(label,target,hosts[0])
         if self.command=="OPTIONS":
             if not synthetic:
                 self.problem(501);return
@@ -379,6 +390,108 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if wants_cors and reply!=(200,allowed_output[1],allowed_output[0]):
             self.problem(502);return
         self.reply(*reply,policy=policy,cors=wants_cors)
+    def upgrade(self,label,target,host):
+        # This entry is after the exact issued host, private ingress and reserved
+        # path checks. It never forwards a socket or any visitor credentials.
+        if self.command!="GET" or self.request_version!="HTTP/1.1":
+            return self.problem(400)
+        try:key,origin,subs=ws.handshake(self.headers)
+        except (ValueError,TypeError):return self.problem(400)
+        if not self.server.stage_secret:return self.problem(403)
+        sid=secrets.token_hex(16)
+        with self.server.lock:
+            lease=self.server.get(label)
+            if not lease or not lease.ws_path or not lease.online or target.partition("?")[0]!=lease.ws_path:
+                code=404
+            elif origin is not None and origin not in (f"https://{host}",lease.ws_origin):
+                code=403
+            elif lease.ws_sid is not None:code=429
+            else:
+                now=self.server.clock()
+                while lease.ingress and lease.ingress[0]+1<=now:lease.ingress.popleft()
+                while lease.longer_ingress and lease.longer_ingress[0]+TTL<=now:lease.longer_ingress.popleft()
+                if (len(lease.ingress)>=MAX_REQUESTS_PER_SECOND or
+                    (lease.rolling_limit and len(lease.longer_ingress)>=MAX_REQUESTS) or
+                    (not lease.rolling_limit and lease.remaining<=0) or not self.server.ws_slots.acquire(False)):
+                    code=429
+                else:
+                    if lease.rolling_limit:lease.longer_ingress.append(now)
+                    else:lease.remaining-=1
+                    lease.ingress.append(now)
+                    lease.ws_sid=sid
+                    code=0
+        if code:return self.problem(code)
+        def event(verb,**params):
+            job=Job(dict(id=secrets.token_hex(16),sid=sid,ws=verb,**params))
+            with self.server.lock:
+                if self.server.get(label) is not lease or lease.ws_sid!=sid:return None
+                lease.ws_job=job
+            job.ready.wait(4)
+            with self.server.lock:
+                if lease.ws_job is job:lease.ws_job=None
+                if self.server.get(label) is not lease:return None
+                result=job.reply
+            if not result or result[0]!=200 or result[2]!="application/json":return None
+            try:
+                val=json.loads(result[1],object_pairs_hook=no_duplicates)
+                return val if isinstance(val,dict) else None
+            except (ValueError,Duplicate,RecursionError):return None
+        conn=watch=None
+        opened=False
+        end_code=1011
+        try:
+            chosen=event("open",path=target,origin=origin,protocols=subs)
+            if chosen is None or set(chosen)!={"protocol"}:return self.problem(502)
+            selected=chosen["protocol"]
+            if selected is not None and selected not in subs:return self.problem(502)
+            opened=True
+            self.protocol_version="HTTP/1.1"
+            self.send_response(101)
+            self.send_header("Connection","Upgrade");self.send_header("Upgrade","websocket")
+            self.send_header("Sec-WebSocket-Accept",ws.accept(key))
+            if selected:self.send_header("Sec-WebSocket-Protocol",selected)
+            self.end_headers()
+            self.close_connection=True
+            conn=ws.visitor_socket(self)
+            budget=ws.Budget()
+            watch=ws.Watch(conn.socket,budget)
+            while budget.alive():
+                p=ws.poll_socket(conn)
+                if p is not None and p[0]=="c":
+                    end_code=ws.closecode(p[1])
+                    break
+                budget.add(p)
+                reply=event("tick",input=p)
+                if reply is None or set(reply)!={"output"}:break
+                q=reply["output"]
+                budget.add(q)
+                ws.deliver(conn,q)
+                if q is not None and q[0]=="c":
+                    end_code=ws.closecode(q[1])
+                    break
+                if p is None and q is None:time.sleep(.04)
+            else:end_code=1001
+        except (ValueError,UnicodeError):
+            end_code=1008
+        except (OSError,TimeoutError):
+            pass
+        except Exception as exc:
+            from websockets.exceptions import WebSocketException
+            if not isinstance(exc,WebSocketException):raise
+        finally:
+            try:
+                if watch:watch.stop()
+                if conn:
+                    try:conn.close(end_code)
+                    except OSError:pass
+                if opened:event("end",code=end_code)
+            finally:
+                with self.server.lock:
+                    if lease.ws_sid==sid:
+                        lease.ws_sid=None
+                        lease.ws_job=None
+                self.server.ws_slots.release()
+
     def control(self,target,identity):
         if self.headers.get("Origin") is not None:
             self.problem(403);return
@@ -387,7 +500,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if target=="/v1/enroll":
             if self.headers.get("Content-Type")!="application/json":
                 self.problem(415);return
-            raw=self.read_body(384 if self.server.stage_secret else 2)
+            raw=self.read_body(1024 if self.server.stage_secret else 2)
             if raw is None:return
             if self.headers.get("Authorization") is not None:
                 self.problem(400);return
@@ -403,7 +516,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.problem(403);return
             try:
                 params=json.loads(raw,object_pairs_hook=no_duplicates)
-                if not isinstance(params,dict) or set(params)-{"name","port","duration_seconds","replace","fixture"} or (params and not self.server.stage_secret):
+                if not isinstance(params,dict) or set(params)-{"name","port","duration_seconds","replace","fixture","ws_path","ws_origin"} or (params and not self.server.stage_secret):
                     raise ValueError()
                 name,port=params.get("name"),params.get("port")
                 duration=params.get("duration_seconds",LEGACY_DURATION)
@@ -413,6 +526,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if "port" in params and (type(port) is not int or not 1<=port<=65535 or port==10000):raise ValueError()
                 fixture=params.get("fixture")
                 if "fixture" in params and fixture!=PROFILE:raise ValueError()
+                ws_path,ws_origin=params.get("ws_path"),params.get("ws_origin")
+                if "ws_path" in params:
+                    if fixture or not ws.path_ok(ws_path) or port is None:raise ValueError()
+                    ws.dependency()
+                if "ws_origin" in params and (not ws_path or not ws.origin_ok(ws_origin)):raise ValueError()
                 replace=params.get("replace")
                 if "replace" in params and (not isinstance(replace,dict) or set(replace)!={"id","offer"}
                    or not all(isinstance(x,str) and JOB_ID.fullmatch(x) for x in replace.values())):raise ValueError()
@@ -420,7 +538,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.problem(400);return
             if replace is not None and owner is None:
                 self.problem(403);return
-            try:assigned=self.server.enroll(identity,name,port,duration,owner,replace,fixture==PROFILE)
+            try:assigned=self.server.enroll(identity,name,port,duration,owner,replace,fixture==PROFILE,ws_path,ws_origin)
             except sqlite3.Error:
                 self.problem(503);return
             if assigned:
@@ -461,6 +579,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     lease.online=True
                     lease.idle_deadline=self.server.clock()+HEARTBEAT_IDLE
                     job=lease.job
+                    if not job or job.delivered:job=lease.ws_job
                     if job and not job.delivered:
                         job.delivered=True
                         data=job.wire
@@ -483,6 +602,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock:
             lease,reason=match()
             job=lease.job if lease else None
+            if lease and (job is None or msg["id"]!=job.wire["id"]):job=lease.ws_job
             ok=job and job.delivered and job.reply is None and msg["id"]==job.wire["id"]
             if ok:
                 lease.idle_deadline=self.server.clock()+HEARTBEAT_IDLE

@@ -29,7 +29,26 @@ With **Deno 2** on your PATH, run `./netunnel test --full -p 3300` and open **ht
 
 The full dashboard checks encoded paths, duplicate query parameters and POST bodies, including image and audio fixtures. It measures local HTTP/1.1 latency and WebSocket echo; 1 MiB download/upload checks run only on click. There is no relay hop in this mode. H2, H3, WebRTC and WebTransport need separately configured endpoints and are marked unavailable. Use Ctrl-C to stop or set a duration, e.g. `-t 1min`.
 
-`--full` is loopback-only and rejects `-s`. To publish the **lightweight** test page instead, use `./netunnel test -s RELAY -n demo -p 3300`. This release does not change the relay, its advertised URL or its HTTPS port; use the precise URL the client prints, including any explicit port.
+`--full` is loopback-only and rejects `-s`. To publish the **lightweight** test page instead, use `./netunnel test -s RELAY -n demo -p 3300`. The v0.1.2 release did not change the relay, its advertised URL or its HTTPS port; use the precise URL the client prints, including any explicit port.
+
+## Quick: publish a WebSocket endpoint
+
+For an app you own that already accepts WebSocket connections at `ws://127.0.0.1:3000/ws`, use the matching source revision at the client and on the relay. **The v0.1.2 archives and an unchanged v0.1.2 broker do not support this.** In the Python environment used by each client/broker that needs WebSockets, install the optional dependency:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install 'websockets==15.0.1'
+./netunnel -s relay.example.net -n chat -p 3000 --ws-path /ws
+```
+
+Use the hostname **and port actually printed** by the CLI, changing `https://` to `wss://` and appending `/ws`. For example, if enrollment returns `https://qt-chat.relay.example.net:10443/`, open `wss://qt-chat.relay.example.net:10443/ws`. Only that literal path is enabled; a query string is preserved. A name collision can change the hostname. Use normal certificate validation.
+
+The default accepts non-browser clients without an Origin and browsers with the exact HTTPS tunnel origin. For a browser UI on a different HTTPS origin you control, append e.g. `--ws-origin https://chat.example.org`. The origin app must accept that same Origin. Do **not** rely on Origin to authenticate users: it can be omitted by a non-browser client. This is a public endpoint; cookies and Authorization headers are not forwarded. Generic guest pages keep their opaque sandbox; their `null` origin is **not** authorized. Running the client-side example from a separate, explicitly allowed HTTPS page is intentional.
+
+The relay forwards complete text/binary messages and negotiates an offered subprotocol, not arbitrary TCP. HTTP/1.1 Upgrade only; ping/pong and framing terminate on each leg, and compression is not negotiated. This bounded, polling-based mode is for small interactive demos: 96 KiB per message, 1 MiB of payload or 256 messages total, 30 seconds data idle and 120 seconds lifetime. There is one active WebSocket per lease and four on each broker; wire overhead and frame limits can end a transfer earlier. Use a provisioned native route for longer or high-throughput connections.
+
+**Operator update:** upgrade `quick/relay.py`, the matching Quick Python modules (including `quick/websocket_mode.py`), and the permissioned `demo/deploy/quick-uds-ingress.py` adapter together. The broker's service interpreter needs the pinned optional dependency; setting up a venv in an interactive shell alone won't change a system service. Keep direct-peer IP protections, fixture-specific response rules, Caddy's exact hostname/SNI checks and the existing HTTPS listener intact. Back up your existing service configuration and validate the matched revision off production first. No new public ports, DNS records, control endpoints or deployed service changes are implied by this source update.
 
 ## Run a local test
 
@@ -147,7 +166,7 @@ The client syntax below requires an existing, compatible Quick HTTPS broker. Put
 
 Run one invocation at a time for a given local port. `-n` requests a label; the broker allocates the actual unique guest hostname. The client prints the verified URL once ready. Keep its foreground process running. A current broker keeps an untimed lease while authenticated control polling remains active; `-t` sets a fixed elapsed limit from successful enrollment (up to 24 hours). Transient errors retry after about five seconds, preserving the same URL while the lease is valid. An expired lease may receive a different URL within the remaining duration, not a deadline reset. Ctrl-C attempts to close the lease; a lost client is reclaimed by the heartbeat idle window. Older brokers do not implement these updated lifetime rules.
 
-Quick is intentionally **limited HTTP**, not native H3, arbitrary TCP/UDP, WebSocket, WebRTC, or WebTransport. The public guest pages run in an opaque sandbox without normal same-origin storage or cookies. The staged broker allows bodies up to 32 KiB per request and 256 KiB per response, one in-flight visitor request per lease, and capped concurrent admission. Updated leases are limited to eight visitor requests per second and 30 per rolling 120 seconds. A 15-second authenticated-heartbeat idle window reclaims a lost client. Enrollment and certificate authorization have additional limits; these defaults are not a production capacity promise. `file -s` requires an explicit, reviewed subdirectory and rejects whole home/root and other sensitive trees. A public guest URL is not authentication. Never expose a management endpoint or an arbitrary home, project, or temporary directory.
+Quick supports **bounded HTTP** and, with a compatible broker, ingress and client, an opt-in WebSocket endpoint. It is not native H3, arbitrary TCP/UDP, WebRTC, or WebTransport. The public guest pages run in an opaque sandbox without normal same-origin storage or cookies. The staged broker allows bodies up to 32 KiB per request and 256 KiB per response, one in-flight visitor request per lease, and capped concurrent admission. Updated leases are limited to eight visitor requests per second and 30 per rolling 120 seconds. A 15-second authenticated-heartbeat idle window reclaims a lost client. Enrollment and certificate authorization have additional limits; these defaults are not a production capacity promise. `file -s` requires an explicit, reviewed subdirectory and rejects whole home/root and other sensitive trees. A public guest URL is not authentication. Never expose a management endpoint or an arbitrary home, project, or temporary directory.
 
 ### At capacity
 

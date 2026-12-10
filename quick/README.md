@@ -2,6 +2,8 @@
 
 Quick publishes one selected local HTTP app, without a per-client mTLS profile or SSH. Start with the private loopback lab below. Public HTTPS requires a separately configured, quota-limited Quick broker behind a permissioned Caddy edge.
 
+The upgraded HTTPS path supports one optional `--ws-path` on ordinary compact clients; see [WebSocket setup and limits](../README.md#quick-publish-a-websocket-endpoint). Generic iframe/guest sandbox rules still apply.
+
 ## Built-in test and file servers
 
 Run from the Netunnel checkout:
@@ -29,7 +31,7 @@ Do not add `-s` unless the selected data may be public and the updated relay is 
 
 The local listener still binds loopback. The relay issues a temporary public HTTPS URL; anyone who has that URL can reach the exposed content. For `file`, public mode requires an explicit directory and refuses the home directory, its parents, filesystem root, hidden directories and sensitive system trees. Choose a reviewed subdirectory containing **only** intended public files. The Quick relay limits each response to **256 KiB**, regardless of the larger local file-server cap.
 
-The public Quick page is sandboxed for stateless HTTP content. It is not a general proxy for sites that need cookies, browser origin storage, same-origin API fetches or WebSocket. The public test page provides direct links and curl examples where its fetch buttons cannot operate within the opaque sandbox. **No H3, WebRTC or WebTransport support is established by these fixtures**; those are separate from the native dashboard transport tests. Test these fixture commands in isolation before exposing them through an operator-controlled edge.
+The public Quick page is sandboxed for stateless HTTP content. It is not a general proxy for sites that need cookies, browser origin storage, unrestricted same-origin API fetches. The public test page provides direct links and curl examples where its fetch buttons cannot operate within the opaque sandbox. **No H3, WebRTC or WebTransport support is established by these fixtures**; those are separate from the native dashboard transport tests. Test these fixture commands in isolation before exposing them through an operator-controlled edge.
 
 Test commands:
 
@@ -90,7 +92,7 @@ test real DNS, TLS, production edge policy, or browser isolation.
   thirty per lease. Four-second visitor wait, 24 workers, 8 KiB parsed headers,
   32 KiB request bodies and 256 KiB responses. No disk persistence.
 - GET, HEAD and POST; no CONNECT, raw TCP/UDP publication, arbitrary upstream
-  selection, absolute URL, redirect forwarding, stream, WebSocket, or cookie
+  selection, absolute URL, redirect forwarding, generic stream, or cookie
   forwarding. The CLI only contacts one locally chosen loopback HTTP port.
   Visitor authorization, cookies, forwarding headers, and arbitrary response
   headers are not transmitted. Treat it as a stateless HTTP capability demo.

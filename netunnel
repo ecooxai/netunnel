@@ -215,8 +215,8 @@ def main():
         sys.path.insert(0,str(Path(__file__).resolve().parent/'quick'))
         from local_mode import main as origin_main
         return origin_main(fields[0],fields[1:])
-    if fields and (fields[0] in ('-s','-n','-p','-t','--server','--name','--port','--time','--tls-name')
-                   or fields[0].startswith(('--server=','--name=','--port=','--time=','--tls-name='))):
+    if fields and (fields[0] in ('-s','-n','-p','-t','--server','--name','--port','--time','--tls-name','--ws-path','--ws-origin')
+                   or fields[0].startswith(('--server=','--name=','--port=','--time=','--tls-name=','--ws-path=','--ws-origin='))):
         sys.path.insert(0,str(Path(__file__).resolve().parent/'quick'))
         from publish import main as quick_main
         return quick_main(fields)

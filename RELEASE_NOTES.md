@@ -1,3 +1,8 @@
+# Unreleased: bounded Quick WebSockets
+
+- Add `--ws-path /ws` for one client-selected local endpoint; optionally admit one additional exact HTTPS browser Origin with `--ws-origin`. Text/binary message forwarding and negotiated subprotocols use the existing authenticated Quick control plane; no general TCP forwarding or default visitor permission changes.
+- Requires matching client, broker, and UDS adapter plus optional `websockets==15.0.1` installed in the client and broker Python environments. This source change does not deploy to a live instance or migrate any listener to 443. Existing HTTP-only clients keep the established protocol.
+
 ## v0.1.2
 
 - Add a local full diagnostic dashboard: `./netunnel test --full -p 3300`. Requires Deno 2 on PATH. The dashboard and origin assets are included in both Linux archives.

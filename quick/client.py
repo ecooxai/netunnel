@@ -9,6 +9,7 @@ import socket
 import ssl
 import sys
 import time
+import websocket_mode as ws
 from relay import (ASSIGNMENT,CREDENTIAL,ENROLL,JOB_ID,LOOP,MAX_JSON,MAX_REQ,MAX_RESP,
                    MIME,SAFE_PATH,TTL,ZONE,payload)
 from staging import (CLOSE_POLL,LEGACY_DURATION,MAX_EXPLICIT_DURATION,MAX_STAGE_TTL,
@@ -77,6 +78,8 @@ class Control:
         if replace is not None:data["replace"]=replace
         fixture=getattr(self,"fixture",None)
         if fixture is not None:data["fixture"]=fixture
+        if getattr(self,"ws_path",None) is not None:data["ws_path"]=self.ws_path
+        if getattr(self,"ws_origin",None) is not None:data["ws_origin"]=self.ws_origin
         st,raw=self.rpc("enroll",json.dumps(data,separators=(",",":")).encode())
         if st==409:
             try:capacity=json.loads(raw)
@@ -99,6 +102,8 @@ class Control:
             if capacity.get("error")=="replacement-budget-unavailable":
                 raise EnrollmentDeclined("No replacement certificate or name budget is available. Nothing was stopped.")
             raise EnrollmentDeclined("Relay did not approve a replacement.")
+        if st==400 and "ws_path" in data:
+            raise EnrollmentDeclined("Quick WebSocket enrollment rejected; upgrade the broker and enable its WebSocket dependency.")
         if st==400 and fixture is not None:
             raise EnrollmentDeclined("This relay does not support the isolated browser test profile. Upgrade it or run netunnel test locally.")
         if st==400 and duration is not LEGACY_DURATION:
@@ -218,26 +223,35 @@ def forward(ctl,local,route,token,ttl,stop_event=None,*,absolute_deadline=None,
         # the poller and reporting a misleading guest readiness timeout.
         if deadline is None or time.monotonic()<deadline-min(1.0,ttl/10):
             raise ValueError(f"relay rejected the active tunnel during {operation} (HTTP 401); check control routing and headers")
-    while (deadline is None or time.monotonic()<deadline) and (stop_event is None or not stop_event.is_set()):
-        st,raw=ctl.rpc("poll",route=route,token=token)
-        if st==401:forbidden("poll");return
-        if st==410:
-            if reconnect:raise LeaseGone("relay no longer holds this tunnel (HTTP 410)")
-            return
-        if st==423:raise LeaseRevoked("Tunnel intentionally stopped by its owner. It will not reopen.")
-        if st==204:
+    session=None
+    if getattr(ctl,"ws_path",None):
+        session=ws.OriginSession(local,ctl.ws_path,getattr(ctl,"ws_origin",None),f"https://{route}.{ctl.zone}:{ctl.port}")
+    try:
+        while (deadline is None or time.monotonic()<deadline) and (stop_event is None or not stop_event.is_set()):
+            if session:session.maintain()
+            st,raw=ctl.rpc("poll",route=route,token=token)
+            if st==401:forbidden("poll");return
+            if st==410:
+                if reconnect:raise LeaseGone("relay no longer holds this tunnel (HTTP 410)")
+                return
+            if st==423:raise LeaseRevoked("Tunnel intentionally stopped by its owner. It will not reopen.")
+            if st==204:
+                if on_poll:on_poll()
+                time.sleep(.15);continue
+            if st!=200:raise ValueError(f"relay poll failed (HTTP {st})")
+            msg=json.loads(raw)
+            replay_ws=isinstance(msg,dict) and "ws" in msg
+            reply=ws.job_reply(session,msg) if replay_ws else ask_origin(local,msg)
+            st,_=ctl.rpc("reply",reply,route,token)
+            if st==401:forbidden("reply");return
+            if st==410:
+                if reconnect:raise LeaseGone("relay no longer holds this tunnel (HTTP 410)")
+                return
+            if st==423:raise LeaseRevoked("Tunnel intentionally stopped by its owner. It will not reopen.")
+            if st not in (204,409):raise ValueError(f"relay reply failed (HTTP {st})")
             if on_poll:on_poll()
-            time.sleep(.15);continue
-        if st!=200:raise ValueError(f"relay poll failed (HTTP {st})")
-        reply=ask_origin(local,json.loads(raw))
-        st,_=ctl.rpc("reply",reply,route,token)
-        if st==401:forbidden("reply");return
-        if st==410:
-            if reconnect:raise LeaseGone("relay no longer holds this tunnel (HTTP 410)")
-            return
-        if st==423:raise LeaseRevoked("Tunnel intentionally stopped by its owner. It will not reopen.")
-        if st not in (204,409):raise ValueError(f"relay reply failed (HTTP {st})")
-        if on_poll:on_poll()
+    finally:
+        if session:session.finish()
 
 if __name__=="__main__":
     try:main()

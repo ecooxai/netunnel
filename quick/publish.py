@@ -11,6 +11,7 @@ import socket
 import ssl
 import sys
 import time
+import websocket_mode as ws
 
 from client import ActiveLimit,Control,EnrollmentDeclined,LeaseGone,LeaseRevoked,forward,port
 from owner import for_relay,selection
@@ -181,11 +182,20 @@ def main(argv=None):
     p.add_argument("-t","--time",type=seconds,help="optional fixed duration, e.g. 1h or 1min (default: while connected)")
     p.add_argument("--tls-name",help="explicit DNS SAN to verify when dialing a relay IP literal")
     p.add_argument("--synthetic-http-test",action="store_true",help=argparse.SUPPRESS)
+    p.add_argument("--ws-path",help="enable bounded WebSockets on one exact local endpoint, e.g. /ws")
+    p.add_argument("--ws-origin",help="also permit this exact HTTPS browser origin for the WS path")
     a=p.parse_args(argv)
+    if a.ws_path:
+        if not ws.path_ok(a.ws_path) or a.synthetic_http_test:p.error("invalid WebSocket path or mode")
+        try:ws.dependency()
+        except ValueError as exc:p.error(str(exc))
+    if a.ws_origin is not None and (not a.ws_path or not ws.origin_ok(a.ws_origin)):
+        p.error("--ws-origin requires --ws-path and a single exact HTTPS origin")
     if a.name is not None and not valid_slug(a.name):p.error("name must be an unreserved lowercase DNS slug, without the qt- prefix")
     try:
         ctl=Public(a.server,a.tls_name)
         ctl.owner_token=for_relay(ctl.host,ctl.port)
+        ctl.ws_path=a.ws_path;ctl.ws_origin=a.ws_origin
         if a.synthetic_http_test:
             from fixture_policy import PROFILE
             ctl.fixture=PROFILE
