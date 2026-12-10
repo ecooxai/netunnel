@@ -127,4 +127,3 @@ def snapshot(work,profile,credentials,features):
     config=work/"features.json";config.write_text(json.dumps(features,separators=(",",":")))
     config.chmod(0o600)
     return file,config
-

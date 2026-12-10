@@ -25,7 +25,7 @@ def substitute(text,old,new):
         raise ValueError("full dashboard source changed; re-audit the isolated loopback projection")
     return text.replace(old,new)
 
-def stage(work,local=True):
+def stage(work,public_origin=None):
     runtime=work/"origin"
     public=work/"public"
     cache=work/"cache"
@@ -38,7 +38,7 @@ def stage(work,local=True):
     except FileNotFoundError:
         raise ValueError("full dashboard assets are missing; use a checkout with demo/origin and demo/public") from None
 
-    if local:
+    if public_origin is None:
         origin=substitute(origin,
             'if (external.protocol!=="https:" || external.href!==external.origin+"/") throw Error("expected exact HTTPS origin");',
             'if (external.origin!=="http://127.0.0.1:"+port || external.href!==external.origin+"/") throw Error("expected exact loopback HTTP origin");')
@@ -76,6 +76,16 @@ def stage(work,local=True):
         page=substitute(page,"<body>","<body>\n<p role=\"note\" style=\"padding:12px 18px;margin:0;background:#162536;color:#e9f2ff\">"
                         "Local full-dashboard fixture: HTTP/1.1 and WebSocket are live. No reverse relay, H2, H3, "
                         "WebRTC, or WebTransport is configured. Bulk 1 MiB checks run only on click.</p>")
+    else:
+        # The standalone upstream demo deliberately accepts one fixed browser
+        # authority. Project the approved origin (including any nondefault
+        # HTTPS port) into this managed run, without loosening the guard.
+        app=substitute(app,"const PUBLIC_HOST='dashboard.example.com', localDev=['localhost','127.0.0.1','[::1]'].includes(location.hostname);",
+                       "const PUBLIC_ORIGIN="+json.dumps(public_origin)+", localDev=false;")
+        app=substitute(app,"if((location.hostname!==PUBLIC_HOST||location.protocol!=='https:')&&!localDev){",
+                       "if(location.origin!==PUBLIC_ORIGIN){")
+        app=substitute(app,"'This dashboard runs only on HTTPS at '+PUBLIC_HOST+'.'",
+                       "'This dashboard is available only at '+PUBLIC_ORIGIN+'.'")
     (runtime/"main.ts").write_text(origin)
     (public/"app.js").write_text(app)
     (public/"index.html").write_text(page)
@@ -139,7 +149,7 @@ def run(port,duration,*,managed=None):
     deno=str(Path(deno).resolve())
     with cancellable() as halted, tempfile.TemporaryDirectory(prefix="netunnel-dashboard-") as td:
         work=Path(td)
-        entry,assets,cache=stage(work,local=managed is None)
+        entry,assets,cache=stage(work,public_origin=managed[1] if managed else None)
         env={"DENO_NO_UPDATE_CHECK":"1","DENO_DIR":str(cache),"NO_COLOR":"1"}
         try:
             version=subprocess.check_output([deno,"--version"],env=env,timeout=5,text=True)
