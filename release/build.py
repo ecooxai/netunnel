@@ -25,7 +25,7 @@ SOURCE = (
     'release/README.md', 'quick/README.md', 'quick/caddy_ask.py', 'quick/client.py',
     'quick/file_origin.py', 'quick/fixture_policy.py', 'quick/local_mode.py', 'quick/owner.py', 'quick/publish.py',
     'quick/relay.py', 'quick/websocket_mode.py', 'quick/staging.py', 'quick/test_origin.py', 'quick/test_page.html',
-    'quick/full_test.py', 'demo/origin/main.ts', 'demo/public/index.html', 'demo/public/app.js', 'demo/public/style.css',
+    'quick/full_test.py', 'quick/full_profile.py', 'demo/origin/main.ts', 'demo/public/index.html', 'demo/public/app.js', 'demo/public/style.css',
     'demo/deploy/quick-uds-ingress.py', 'demo/deploy/quick-individual-uds.Caddyfile',
     'demo/deploy/quick-apex-add.caddy', 'deploy/Netunnel.Caddyfile',
 )
@@ -74,7 +74,7 @@ def build(repo, revision, version, machine, cache, out):
     prefix=f'netunnel-{version}-linux-{machine}'
     about={'format':1,'version':version,'source_commit':commit,'source_repository':'https://github.com/ecooxai/netunnel',
            'architecture':machine,'frp_version':FRP,'frp_archive_url':url,'frp_archive_sha256':expected,
-           'runtime':'Python 3.11 or later; openssl command for profile issuance; Deno 2 on PATH for optional local test --full',
+           'runtime':'Python 3.11 or later; openssl command for profile issuance; Deno 2 on PATH for full diagnostics (test --quick requires no Deno)',
            'files_sha256':{n:sha(b) for n,b in sorted(files.items())}}
     files['BUILD-INFO.json']=(json.dumps(about,indent=2,sort_keys=True)+'\n').encode()
     out.mkdir(parents=True,exist_ok=True)

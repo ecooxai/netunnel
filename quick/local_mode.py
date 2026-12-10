@@ -1,6 +1,7 @@
 """Run isolated local origins, optionally sharing through the existing Quick CLI."""
 import argparse
 import contextlib
+import errno
 from pathlib import Path
 import sys
 import threading
@@ -35,16 +36,21 @@ def serve(server):
             thread.join()
 
 def main(kind,argv):
-    purpose=("Run a synthetic HTTP diagnostic fixture; no private host data." if kind=="test" else
+    purpose=("Run the full diagnostics dashboard (local by default), or a compact Quick fixture." if kind=="test" else
              "Serve selected files read-only over loopback by default.")
     p=argparse.ArgumentParser(prog=f"netunnel {kind}",description=purpose)
     if kind=="file":
         p.add_argument("directory",nargs="?",help="default: current working directory; an explicit non-home directory is required with -s")
     else:
-        p.add_argument("--full","--dashboard",action="store_true",
-                       help="launch the existing full dashboard locally with Deno 2 (HTTP/1.1 and WS)")
+        mode=p.add_mutually_exclusive_group()
+        mode.add_argument("--full","--dashboard",action="store_true",
+                          help="explicit alias for the default local full dashboard (Deno 2)")
+        mode.add_argument("--quick",action="store_true",help="compact HTTP checks without Deno; accepts -s")
+        mode.add_argument("--profile",help="operator-issued native client profile for a managed full dashboard")
+        p.add_argument("--public-origin",help="exact public HTTPS origin assigned to --profile")
+        p.add_argument("--features",help="owned JSON file with the managed dashboard's five-protocol endpoints")
     default_port=3300 if kind=="test" else 8000
-    p.add_argument("-p","--port",type=port,default=default_port,help=f"local loopback port (default {default_port})")
+    p.add_argument("-p","--port",type=port,help=f"local loopback port (default {default_port}, or the issued target with --profile)")
     p.add_argument("-s","--server",help="explicitly publish through a verified Quick HTTPS relay")
     p.add_argument("-n","--name",help="optional public name; requires -s")
     p.add_argument("-t","--time",type=seconds,help="duration, e.g. 1min (default: while running)")
@@ -52,20 +58,36 @@ def main(kind,argv):
     a=p.parse_args(argv)
     if not a.server and (a.name is not None or a.tls_name is not None):
         p.error("-n and --tls-name require -s")
+    effective_port=a.port or default_port
     try:
-        if kind=="test" and a.full:
-            if a.server:
-                p.error("--full is loopback-only; ordinary Quick does not forward the full dashboard's WSS/UDP protocols")
-            from full_test import run
-            return run(a.port,a.time)
+        if kind=="test":
+            if a.profile is not None:
+                if a.server or not a.public_origin or not a.features:
+                    p.error("--profile requires --public-origin and --features; do not combine with -s")
+                from full_profile import load
+                from full_test import run
+                data=load(a.profile,a.public_origin,a.features,a.port,a.time)
+                effective_port=data[0]
+                return run(effective_port,data[-1],managed=data)
+            if a.public_origin is not None or a.features is not None:
+                p.error("--public-origin and --features require --profile")
+            if a.full and a.server:
+                p.error("--full is loopback-only with no -s; to publish use netunnel test --profile PATH --public-origin HTTPS_URL --features JSON")
+            if not a.quick and not a.server:
+                from full_test import run
+                return run(effective_port,a.time)
+            if a.server and not a.quick:
+                print("Legacy test -s selects the compact Quick HTTP fixture; use --quick explicitly. "
+                      "For the full public dashboard use --profile, --public-origin and --features.",
+                      file=sys.stderr,flush=True)
         if a.server is not None:address(a.server,a.tls_name)
         if kind=="file":
             from file_origin import make_server
             selected=public_directory(a.directory) if a.server is not None else a.directory
-            server=make_server(directory=selected,port=a.port)
+            server=make_server(directory=selected,port=effective_port)
         else:
             from test_origin import make_server
-            server=make_server(port=a.port)
+            server=make_server(port=effective_port)
         with serve(server) as worker:
             url=f"http://127.0.0.1:{server.server_port}/"
             action="Synthetic HTTP diagnostic" if kind=="test" else f"Read-only files from {server.directory}"
@@ -81,4 +103,12 @@ def main(kind,argv):
             if a.time is not None:opts+=["-t",f"{a.time}s"]
             return publish(opts)
     except KeyboardInterrupt:return 0
-    except (OSError,ValueError) as exc:p.error(str(exc))
+    except OSError as exc:
+        if exc.errno==errno.EADDRINUSE:
+            chosen=effective_port
+            another=default_port+1 if chosen!=default_port+1 else default_port+2
+            advice=("stop the existing listener or use a profile issued for a different test port"
+                    if kind=="test" and a.profile is not None else f"stop the existing listener or try -p {another}")
+            p.error(f"127.0.0.1:{chosen} is already in use; {advice}")
+        p.error(str(exc))
+    except ValueError as exc:p.error(str(exc))

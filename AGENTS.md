@@ -5,7 +5,7 @@
 - Use normal TLS validation for live checks. Verify negotiated protocols and exact request path/query and response bytes rather than inferring support from configuration.
 - Run the relevant smoke tests from README.md; include the protocol actually negotiated and whether tests were loopback or public.
 
-For local full-dashboard changes, run `python3 -B quick/full_test_smoke.py --chromium /path/to/chromium` with Deno 2 and Node 22+ installed. Do not publish the full local fixture or claim native relay protocols from loopback checks.
+For local full-dashboard changes, run `python3 -B quick/full_test_smoke.py --chromium /path/to/chromium` with Deno 2 and Node 22+ installed. Do not publish the local-mode fixture or claim native relay protocols from loopback checks. Use the managed `test --profile … --public-origin … --features …` runner and a dedicated, authenticated native profile for the public test tunnel.
 
 For Quick WebSocket changes, exercise the matched broker, UDS adapter and client in an isolated TLS setup. Run `python3 quick/websocket_policy_smoke.py` and see `tests/quick_wss/` for the two browser fixtures. Keep authentication on all lease controls and do not silently open a public WebSocket endpoint for an existing HTTP-only lease.
 

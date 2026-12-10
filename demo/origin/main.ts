@@ -1,13 +1,15 @@
 // Dedicated, loopback-only Deno origin. No third-party imports or dynamic paths.
 const args = new Map<string,string>();
 for (let i=0;i<Deno.args.length;i+=2) {
-  if (!["--port","--public-origin","--config"].includes(Deno.args[i]) || !Deno.args[i+1] || args.has(Deno.args[i])) throw Error("invalid arguments");
+  if (!["--port","--public-origin","--config","--readiness-id"].includes(Deno.args[i]) || !Deno.args[i+1] || args.has(Deno.args[i])) throw Error("invalid arguments");
   args.set(Deno.args[i],Deno.args[i+1]);
 }
 const port = Number(args.get("--port") || 19710);
 if (!Number.isInteger(port)||port<1024||port>65535||port===10000) throw Error("expected unprivileged fixture port");
 const external = new URL(args.get("--public-origin") || "https://dashboard.example.com");
 if (external.protocol!=="https:" || external.href!==external.origin+"/") throw Error("expected exact HTTPS origin");
+const readiness = args.get("--readiness-id");
+if (readiness && !/^[a-f0-9]{32}$/.test(readiness)) throw Error("invalid readiness id");
 type Config = {webtransportUrl:string|null,rtcAvailable:boolean,rtcOfferUrl:string|null,h2PingUrl:string|null,h3PingUrl:string|null};
 const def:Config = {webtransportUrl:null,rtcAvailable:false,rtcOfferUrl:null,h2PingUrl:null,h3PingUrl:null};
 async function config():Promise<Config> {
@@ -66,6 +68,8 @@ Deno.serve({hostname:"127.0.0.1",port,onListen:({port})=>console.log("Deno demo 
   const method=req.method, get=method==="GET",head=method==="HEAD";
   if(!allowed(remote+":all",160,80))return response("Busy",429,{"Retry-After":"1"});
   if(path==="/health"&&get)return json({ok:true,service:"netunnel-deno-demo"});
+  if(path==="/api/ping"&&get && readiness && target==="/api/ping?netunnel_ready="+readiness)
+    return json({ok:true,target,managed_ready:readiness});
   if(path==="/api/ping"&&get)return json({ok:true,target});
   if(path==="/api/advanced"&&get)return json(await config());
   if(path==="/api/download" && (get||head)){

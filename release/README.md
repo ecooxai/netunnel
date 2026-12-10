@@ -10,9 +10,9 @@ sha256sum --check --ignore-missing SHA256SUMS
 tar -xzf netunnel-v0.1.2-linux-x64.tar.gz
 cd netunnel-v0.1.2-linux-x64
 ./netunnel --help
-./netunnel test -p 3300                  # local diagnostic, not public
+./netunnel test --quick -p 3300          # compact local diagnostic, Python only
 # Or, after stopping it and with Deno 2 on PATH:
-./netunnel test --full -p 3300           # local HTTP/1.1 + WS dashboard
+./netunnel test -p 3300                  # full local HTTP/1.1 + WS dashboard
 ./netunnel file ./share -p 8000          # serve a selected directory on loopback
 ```
 

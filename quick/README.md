@@ -6,10 +6,12 @@ The upgraded HTTPS path supports one optional `--ws-path` on ordinary compact cl
 
 ## Built-in test and file servers
 
+This page describes the Python-only fixtures. Omit `--quick` to start the full local dashboard (requires Deno 2), or see the [managed full dashboard](../README.md#open-a-managed-five-protocol-test-tunnel) for the operator-issued native path.
+
 Run from the Netunnel checkout:
 
 ```sh
-./netunnel test -p 3300   # http://127.0.0.1:3300/
+./netunnel test --quick -p 3300   # http://127.0.0.1:3300/
 ./netunnel file           # current directory, http://127.0.0.1:8000/
 ./netunnel file ~         # explicit home directory, loopback only
 ./netunnel file ./public  # another explicit directory
@@ -25,7 +27,7 @@ These commands bind IPv4 loopback by default and print the local URL. If the sug
 Do not add `-s` unless the selected data may be public and the updated relay is available:
 
 ```sh
-./netunnel test -p 3300 -s t.dotnet.ddnsgeek.com -n diagnostic -t 1min
+./netunnel test --quick -p 3300 -s t.dotnet.ddnsgeek.com -n diagnostic -t 1min
 ./netunnel file ./public -s t.dotnet.ddnsgeek.com -n files
 ```
 

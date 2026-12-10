@@ -1,3 +1,8 @@
+# Unreleased: launch the full diagnostics app with `netunnel test`
+
+- Full local dashboard (Deno 2) is now the default. `--full` and `--dashboard` are still aliases; use `--quick` for the compact Python-only fixture. Legacy `test -s` remains compact and emits a notice.
+- Managed tests start the full Deno origin and authenticated native client together using an operator-issued profile and exact HTTPS features. The existing edge supplies WSS, H2, H3, WebRTC and WebTransport; opening the page alone does not verify them. No change to the public relay's capabilities, listeners or deployed service.
+
 # Unreleased: bounded Quick WebSockets
 
 - Add `--ws-path /ws` for one client-selected local endpoint; optionally admit one additional exact HTTPS browser Origin with `--ws-origin`. Text/binary message forwarding and negotiated subprotocols use the existing authenticated Quick control plane; no general TCP forwarding or default visitor permission changes.

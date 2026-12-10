@@ -24,12 +24,37 @@ cd netunnel-v0.1.2-linux-x64
 
 These are pre-bundled Linux distributions, not standalone binaries: keep the extracted directory intact and have **Python 3.11+** installed. OpenSSL is also needed for `netunnel init`. No `fetch` is needed for the release archives. The source checkout's automated `fetch` remains Linux x86-64 only.
 
-## Full local dashboard (v0.1.2)
-With **Deno 2** on your PATH, run `./netunnel test --full -p 3300` and open **http://127.0.0.1:3300/**. This works from a source checkout or either unpacked Linux release. Ordinary `netunnel test` needs no Deno.
+## Full diagnostic dashboard
 
-The full dashboard checks encoded paths, duplicate query parameters and POST bodies, including image and audio fixtures. It measures local HTTP/1.1 latency and WebSocket echo; 1 MiB download/upload checks run only on click. There is no relay hop in this mode. H2, H3, WebRTC and WebTransport need separately configured endpoints and are marked unavailable. Use Ctrl-C to stop or set a duration, e.g. `-t 1min`.
+With **Deno 2** on your PATH, run `./netunnel test -p 3300` and open **http://127.0.0.1:3300/**. The older `--full` and `--dashboard` options remain aliases. The full page verifies encoded paths, duplicate query parameters and POST bodies (including generated image and audio). It measures HTTP/1.1 and WebSocket echo locally; the 1 MiB download and upload run only on click. No relay is contacted in local mode. H2, H3, WebRTC and WebTransport are explicitly marked unavailable.
 
-`--full` is loopback-only and rejects `-s`. To publish the **lightweight** test page instead, use `./netunnel test -s RELAY -n demo -p 3300`. The v0.1.2 release did not change the relay, its advertised URL or its HTTPS port; use the precise URL the client prints, including any explicit port.
+Use `./netunnel test --quick -p 3300` for the compact HTTP fixture without Deno, or `./netunnel test --quick -s RELAY -n demo -p 3300` to publish that same limited fixture. Legacy `test -s` still runs the compact fixture and says so. Quick is not the full five-protocol dashboard.
+
+### Open a managed five-protocol test tunnel
+
+An operator must first [issue a native client profile](#set-up-your-own-server-native-relay) and configure a dedicated, matching [HTTPS and advanced dashboard edge](demo/deploy/README.md). The native HTTP route (and optional native TCP bridge) must point to the **same** dedicated loopback port on your machine. The CLI does not provision a TLS edge, DNS, WebRTC signaling/ICE, an HTTP/3 listener, or a WebTransport endpoint on a generic public relay.
+
+```sh
+./netunnel test --profile /private/client/profile.json \
+  --public-origin https://demo.example.net \
+  --features /private/dashboard-features.json -t 12h
+```
+
+Use the exact HTTPS origin allocated by the operator, including its port if not 443. The local port comes from the issued profile; add `-p` only if it matches that target. The CLI starts the loopback Deno app and the authenticated native client together. It prints the public URL only after a request through normal HTTPS trust returns proof from this particular app instance. **Open that URL in Chrome to check the actual negotiated protocols**; a ready URL alone does not prove HTTP/3, WebRTC or WebTransport. This launcher does not require SSH unless your operator's separate gateway setup uses it.
+
+Example capabilities for the included edge fixture (ports depend on the operator):
+
+```json
+{
+  "h2PingUrl": "https://demo.example.net/api/ping",
+  "h3PingUrl": "https://demo.example.net:19443/api/ping",
+  "webtransportUrl": "https://demo.example.net/wt",
+  "rtcAvailable": true,
+  "rtcOfferUrl": "https://demo.example.net/rtc/offer"
+}
+```
+
+Use same-host HTTPS endpoints and a distinct H3 discovery URL so the browser can distinguish both HTTP versions. Never put credentials in the features file. Keep the issued profile and client key owner-only (0600); keep the companion certificate and CA beside the profile. The managed runner caps sessions at 12 hours (or a shorter `-t`), and Ctrl-C/SIGTERM stops both children. The operator must arm independent edge cleanup for a public release gate as well. The public URL is not visitor authentication.
 
 ## Quick: publish a WebSocket endpoint
 
@@ -55,7 +80,8 @@ The relay forwards complete text/binary messages and negotiates an offered subpr
 From the project checkout, use Python 3.11 or newer. Native relay setup also needs OpenSSL; automatic frp downloads are available for Linux amd64.
 
 ```sh
-./netunnel test -p 3300   # http://127.0.0.1:3300/
+./netunnel test -p 3300           # full local dashboard (Deno 2)
+./netunnel test --quick -p 3300   # compact fixture (Python only)
 ./netunnel file           # current directory at http://127.0.0.1:8000/
 ./netunnel file ./public  # a specific existing directory
 ```
@@ -106,7 +132,7 @@ On the gateway:
 ./netunnel server --config "$HOME/netunnel-demo-bundle/edge/profile.json"
 ```
 
-On the client, run your HTTP application on loopback port 3300. For a demo use `./netunnel test -p 3300` in another foreground terminal. Place the complete issued `client/` directory at `$HOME/netunnel-demo-client`, then start the client:
+On the client, run your HTTP application on loopback port 3300. For this native HTTP-only demo, use `./netunnel test --quick -p 3300` in another foreground terminal. Place the complete issued `client/` directory at `$HOME/netunnel-demo-client`, then start the client:
 
 ```sh
 ./netunnel client --config "$HOME/netunnel-demo-client/profile.json"
@@ -160,7 +186,7 @@ The client syntax below requires an existing, compatible Quick HTTPS broker. Put
 
 ```sh
 ./netunnel -s "$QUICK_RELAY" -n demo -p 3300 -t 1h
-./netunnel test -p 3300 -s "$QUICK_RELAY" -n diagnostic -t 1min
+./netunnel test --quick -p 3300 -s "$QUICK_RELAY" -n diagnostic -t 1min
 ./netunnel file ./public -s "$QUICK_RELAY" -n files
 ```
 
