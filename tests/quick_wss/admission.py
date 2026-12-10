@@ -49,7 +49,9 @@ def ordinary_checks(ca, target, origin, *, check_idle):
             start=time.monotonic()
             try:
                 ws.recv(timeout=37)
-            except ConnectionClosed:
+            except ConnectionClosed as exc:
+                assert exc.rcvd is not None and exc.rcvd.code == 1001, repr(exc)
+                print('PASS idle cutoff sent close frame 1001')
                 elapsed=time.monotonic()-start
                 assert 24<=elapsed<=36,elapsed
             else:raise AssertionError('no idle disconnect')
