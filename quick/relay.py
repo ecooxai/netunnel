@@ -421,12 +421,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     lease.ws_sid=sid
                     code=0
         if code:return self.problem(code)
-        def event(verb,**params):
+        def event(verb,*,wait=4,**params):
             job=Job(dict(id=secrets.token_hex(16),sid=sid,ws=verb,**params))
             with self.server.lock:
                 if self.server.get(label) is not lease or lease.ws_sid!=sid:return None
                 lease.ws_job=job
-            job.ready.wait(4)
+            job.ready.wait(wait)
             with self.server.lock:
                 if lease.ws_job is job:lease.ws_job=None
                 if self.server.get(label) is not lease:return None
@@ -461,7 +461,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     end_code=ws.closecode(p[1])
                     break
                 budget.add(p)
-                reply=event("tick",input=p)
+                wait=max(0,min(4,budget.until()-time.monotonic()))
+                if not wait:raise ws.DeadlineReached("expired WS session")
+                reply=event("tick",wait=wait,input=p)
+                if not budget.alive():raise ws.DeadlineReached("expired WS session")
                 if reply is None or set(reply)!={"output"}:break
                 q=reply["output"]
                 budget.add(q)
@@ -471,6 +474,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     break
                 if p is None and q is None:time.sleep(.04)
             else:end_code=1001
+        except ws.DeadlineReached:
+            end_code=1001
         except (ValueError,UnicodeError):
             end_code=1008
         except (OSError,TimeoutError):
@@ -480,10 +485,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(exc,WebSocketException):raise
         finally:
             try:
-                if watch:watch.stop()
                 if conn:
                     try:conn.close(end_code)
                     except OSError:pass
+                    finally:
+                        if watch:watch.stop()
                 if opened:event("end",code=end_code)
             finally:
                 with self.server.lock:

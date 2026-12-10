@@ -34,7 +34,10 @@ b=ws.Budget()
 for _ in range(ws.MAX_MESSAGES):b.add(["b",""])
 rejected(lambda:b.add(["b",""]))
 b=ws.Budget()
-with patch.object(ws.time,"monotonic",return_value=b.last+ws.IDLE+1): assert not b.alive()
+with patch.object(ws.time,"monotonic",return_value=b.last+ws.IDLE+1):
+    assert not b.alive()
+    rejected(lambda:b.add(["b",""]))
+    assert b.count==0
 b.last=b.start+ws.LIFETIME
 with patch.object(ws.time,"monotonic",return_value=b.start+ws.LIFETIME+1): assert not b.alive()
 print("PASS exact path, origin and subprotocol, RFC6455 accept, text/binary envelopes, byte/message/idle/lifetime caps")

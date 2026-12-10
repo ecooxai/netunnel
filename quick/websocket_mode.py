@@ -14,6 +14,7 @@ MAX_MESSAGES = 256
 MAX_FRAMES = 1024
 IDLE = 30
 LIFETIME = 120
+TEARDOWN = 2  # transport only; never extends data admission
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9a-zA-Z-]{1,64}")
 PATH = re.compile(r"/(?:[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)?/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)?")
 SID = re.compile(r"[0-9a-f]{32}")
@@ -119,19 +120,26 @@ def deliver(conn,p):
         conn.send(unpack(p))
 
 
+class DeadlineReached(ValueError):
+    pass
+
+
 class Budget:
     def __init__(self):
         self.start=self.last=time.monotonic()
         self.count=self.size=0
+    def until(self):
+        return min(self.start+LIFETIME,self.last+IDLE)
     def alive(self):
-        now=time.monotonic()
-        return now-self.start < LIFETIME and now-self.last < IDLE
+        return self.until() > time.monotonic()
     def add(self,p):
         if p is None or (isinstance(p,list) and p and p[0]=="c"):return
+        now=time.monotonic()
+        if now>=self.until():raise DeadlineReached("WebSocket data deadline reached")
         value=unpack(p)
         self.size+=len(value.encode("utf-8")) if isinstance(value,str) else len(value)
         self.count+=1
-        self.last=time.monotonic()
+        self.last=now
         if self.size>MAX_BYTES or self.count>MAX_MESSAGES:
             raise ValueError("connection budget reached")
 
@@ -143,9 +151,9 @@ class Watch:
         def guard():
             while True:
                 now=time.monotonic()
-                wait=min(budget.start+LIFETIME,budget.last+IDLE)-now
+                wait=budget.until()+TEARDOWN-now
                 if self.done.wait(max(0,wait)):return
-                if not budget.alive():
+                if budget.until()+TEARDOWN<=time.monotonic():
                     try:sock.shutdown(socket.SHUT_RDWR)
                     except OSError:pass
                     return
@@ -184,14 +192,15 @@ class OriginSession:
         self.origin=origin
         self.guest=guest
         self.conn=self.sid=self.budget=self.watch=None
-    def finish(self):
-        if self.watch:self.watch.stop()
+    def finish(self,code=1000):
         if self.conn:
-            try:self.conn.close()
+            try:self.conn.close(code)
             except OSError:pass
+            finally:
+                if self.watch:self.watch.stop()
         self.conn=self.sid=self.budget=self.watch=None
     def maintain(self):
-        if self.conn and not self.budget.alive(): self.finish()
+        if self.conn and self.budget.until()+TEARDOWN<=time.monotonic():self.finish(1001)
     def request(self,msg):
         from websockets.exceptions import WebSocketException
         from websockets.sync.client import connect,ClientConnection
@@ -230,20 +239,20 @@ class OriginSession:
             return {"protocol":self.conn.subprotocol}
         if sid!=self.sid or self.conn is None: raise ValueError("no such local WS session")
         if verb=="end" and set(msg)=={"id","sid","ws","code"}:
-            try:self.conn.close(closecode(msg["code"]))
-            finally:self.finish()
+            self.finish(closecode(msg["code"]))
             return {}
         if verb!="tick" or set(msg)!={"id","sid","ws","input"}:raise ValueError("invalid WS job")
-        if not self.budget.alive():
-            self.finish()
-            raise ValueError("expired WS session")
         try:
+            if not self.budget.alive():raise DeadlineReached("expired WS session")
             p=msg["input"]
             self.budget.add(p)
             deliver(self.conn,p)
             out=poll_socket(self.conn)
             self.budget.add(out)
             return {"output":out}
+        except DeadlineReached:
+            self.finish(1001)
+            return {"output":["c",1001]}
         except (ValueError,WebSocketException,OSError):
             self.finish()
             raise

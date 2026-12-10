@@ -77,6 +77,7 @@ _TOKEN=re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 WS_WIRE_LIMIT=1024*1024+65536  # Broker separately caps aggregate payload at 1 MiB.
 WS_IDLE=30
 WS_LIFETIME=120
+WS_CLOSE_GRACE=2  # broker stops admitting app data at its original deadline
 
 def _one(headers,key):
  values=headers.get_all(key,[])
@@ -111,7 +112,7 @@ def _pump(a,b,visitor_reader):
  if first:pending[b].extend(first)
  reads=set(peers); started=last=time.monotonic(); total=len(first or b"")
  while True:
-  now=time.monotonic();remaining=min(started+WS_LIFETIME,last+WS_IDLE)-now
+  now=time.monotonic();remaining=min(started+WS_LIFETIME,last+WS_IDLE)+WS_CLOSE_GRACE-now
   if remaining<=0:return
   if len(reads)<2 and not any(pending.values()):return
   watch=[s for s in reads if not pending[peers[s]]]
