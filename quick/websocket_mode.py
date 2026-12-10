@@ -212,6 +212,10 @@ class OriginSession:
             # Pin a socket to the CLI-selected loopback port. No proxy, redirects,
             # forwarded cookies, credentials, extensions or user-selected address.
             sock=socket.create_connection(("127.0.0.1",self.local),timeout=2)
+            # The 2 s timeout is for the TCP dial only. websockets doesn't
+            # reset an explicitly supplied plain socket; leaving it set makes
+            # healthy idle connections fail on the background reader thread.
+            sock.settimeout(None)
             try:
                 self.conn=connect(f"ws://localhost:{self.local}"+target,sock=sock,proxy=None,
                                   origin=org,subprotocols=subs or None,compression=None,
