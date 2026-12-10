@@ -31,7 +31,7 @@ def dependency():
 
 
 def path_ok(path):
-    return isinstance(path, str) and len(path) <= 160 and PATH.fullmatch(path) and not path.startswith(("/v1/", "/.well-known/")) and path != "/v1"
+    return isinstance(path, str) and len(path) <= 160 and (path == "/" or PATH.fullmatch(path)) and not path.startswith(("/v1/", "/.well-known/")) and path != "/v1"
 
 
 def origin_ok(origin):
@@ -202,7 +202,7 @@ class OriginSession:
         if verb=="open":
             if set(msg)!={"id","sid","ws","path","origin","protocols"}:raise ValueError("invalid opening job")
             target=msg["path"]
-            if (not isinstance(target,str) or target.partition("?")[0]!=self.path or not re.fullmatch(r"/[!-~]{1,4095}",target)
+            if (not isinstance(target,str) or target.partition("?")[0]!=self.path or not re.fullmatch(r"/[!-~]{0,4095}",target)
                 or "#" in target or "\\" in target or not 1<=self.local<=65535 or self.local==10000):
                 raise ValueError("invalid local target")
             org,subs=msg["origin"],msg["protocols"]
@@ -262,4 +262,3 @@ def job_reply(session,msg):
     data=json.dumps(result,separators=(",",":")).encode()
     return json.dumps({"id":msg.get("id"),"status":status,"type":"application/json",
                        "body":base64.b64encode(data).decode()},separators=(",",":")).encode()
-
