@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import shutil
 import socket
 import subprocess
 import tarfile
@@ -21,22 +22,22 @@ def free_ports(count):
         for s in sockets:s.bind(('127.0.0.1',0))
         return [s.getsockname()[1] for s in sockets]
 
-def get(port,path):
+def get(port,path,host='127.0.0.1'):
     conn=http.client.HTTPConnection('127.0.0.1',port,timeout=0.8)
     try:
-        conn.request('GET',path,headers={'Host':'127.0.0.1'})  # raw TCP does not rewrite Host
+        conn.request('GET',path,headers={'Host':host})  # raw TCP does not rewrite Host
         response=conn.getresponse()
         return response.status,response.read()
     finally:
         conn.close()
 
-def wait_http(port,path,match,processes,timeout=25):
+def wait_http(port,path,match,processes,timeout=25,host='127.0.0.1'):
     end=time.monotonic()+timeout
     while time.monotonic()<end:
         for p in processes:
             if p.poll() is not None:raise RuntimeError(f'process exited: {p.args[0]}, {p.returncode}')
         try:
-            status,body=get(port,path)
+            status,body=get(port,path,host)
             if status==200 and match in body:return
         except (OSError,http.client.HTTPException):pass
         time.sleep(.12)
@@ -88,8 +89,17 @@ def main():
         testport,fileport,control,remote=free_ports(4)
         share=tmp/'share';share.mkdir()
         target=secrets.token_hex(20).encode();(share/'fixture.txt').write_bytes(target)
-        with child([launcher,'test','-p',str(testport)],env) as test:
-            wait_http(testport,'/',b'<html',[test])
+        with child([launcher,'test','--quick','-p',str(testport)],env) as test:
+            wait_http(testport,'/',b'Netunnel HTTP Test',[test])
+        deno=shutil.which('deno',path=env.get('PATH'))
+        if deno and subprocess.check_output([deno,'--version'],env=env,timeout=5).startswith(b'deno 2.'):
+            with child([launcher,'test','-p',str(testport)],env) as dashboard:
+                authority=f'127.0.0.1:{testport}'
+                wait_http(testport,'/',b'Local full-dashboard fixture',[dashboard],host=authority)
+                status,body=get(testport,'/api/advanced',authority)
+                assert status==200 and json.loads(body)=={'rtcAvailable':False,'h2PingUrl':None,
+                       'h3PingUrl':None,'rtcOfferUrl':None,'webtransportUrl':None}
+            print('PASS bundled local full dashboard default (Deno 2)')
         with child([launcher,'file',share,'-p',str(fileport)],env) as files:
             wait_http(fileport,'/fixture.txt',target,[files])
             token=secrets.token_hex(24)

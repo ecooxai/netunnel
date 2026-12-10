@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Black-box loopback-only verification of netunnel test --full."""
+"""Black-box loopback-only verification of the default Netunnel test dashboard."""
 import argparse
-import contextlib
 import hashlib
 import http.client
 import json
@@ -32,8 +31,8 @@ def call(port,method,path,body=None,headers=None):
         return r.status,r.read(),dict(r.getheaders())
     finally:c.close()
 
-def launch(port,alias="--full"):
-    return subprocess.Popen([CLI,"test",alias,"-p",str(port)],stdout=subprocess.PIPE,
+def launch(port,*aliases):
+    return subprocess.Popen([CLI,"test",*aliases,"-p",str(port)],stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,text=True)
 
 def main():
@@ -67,7 +66,8 @@ def main():
         metrics=json.loads(digest)
         assert status==200 and metrics["bytes"]==1048576 and metrics["sha256"]==hdr["X-Content-SHA256"]
         duplicate=subprocess.run([CLI,"test","--dashboard","-p",str(port),"-t","1s"],capture_output=True,timeout=8)
-        assert duplicate.returncode!=0 and b"Address already in use" in duplicate.stderr
+        assert duplicate.returncode!=0 and f"127.0.0.1:{port} is already in use".encode() in duplicate.stderr
+        assert f"-p {3302 if port==3301 else 3301}".encode() in duplicate.stderr
         if a.chromium:
             subprocess.run(["node",str(Path(__file__).with_name("full_test_browser.cjs")),a.chromium,url],
                            check=True,timeout=60)
@@ -81,6 +81,18 @@ def main():
     assert proc.returncode==0 and not reachable(port),"Ctrl+C did not close the Deno listener"
     timed=subprocess.run([CLI,"test","--dashboard","-p",str(port),"-t","1s"],capture_output=True,timeout=14)
     assert timed.returncode==0 and not reachable(port),(timed.stderr,timed.stdout)
-    print("PASS Ctrl+C and timed shutdown; no public listeners or grants")
+    for alias in ("--full","--dashboard"):
+        proc=launch(port,alias)
+        try:
+            assert select.select([proc.stdout],[],[],12)[0],"full alias did not announce readiness"
+            assert proc.stdout.readline().strip()==f"http://{LOOP}:{port}/"
+            assert call(port,"GET","/health")[0]==200
+        finally:
+            if proc.poll() is None:proc.send_signal(signal.SIGTERM)
+            try:out,err=proc.communicate(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.kill();proc.communicate(timeout=4);raise
+        assert proc.returncode==0 and not reachable(port),(alias,out,err)
+    print("PASS default dashboard, both legacy aliases, Ctrl+C, SIGTERM and timed shutdown; no public listeners or grants")
 
 if __name__=="__main__":main()

@@ -60,20 +60,21 @@ def API(call):
 
 def local(chromium=None):
     p=free()
-    bad=subprocess.run([CLI,"test","-p","10000"],capture_output=True,timeout=3)
+    bad=subprocess.run([CLI,"test","--quick","-p","10000"],capture_output=True,timeout=3)
     assert bad.returncode!=0
-    child=open_process([CLI,"test","-p",str(p)])
+    child=open_process([CLI,"test","--quick","-p",str(p)])
     try:
         assert ready(child)==f"http://{LOOP}:{p}/"
         API(lambda path,method="GET",body=None:send(p,f"{LOOP}:{p}",path,body,method))
         if chromium:
             subprocess.run(["node",str(Path(__file__).with_name("test_browser.cjs")),
                             chromium,f"http://{LOOP}:{p}/"],check=True,timeout=40)
-        duplicate=subprocess.run([CLI,"test","-p",str(p)],capture_output=True,timeout=3)
-        assert duplicate.returncode!=0 and b"Address already in use" in duplicate.stderr
+        duplicate=subprocess.run([CLI,"test","--quick","-p",str(p)],capture_output=True,timeout=3)
+        assert duplicate.returncode!=0 and f"127.0.0.1:{p} is already in use".encode() in duplicate.stderr
+        assert f"-p {3302 if p==3301 else 3301}".encode() in duplicate.stderr
     finally:stop(child)
     assert not available(p)
-    ended=subprocess.run([CLI,"test","-p",str(p),"-t","1s"],capture_output=True,timeout=4)
+    ended=subprocess.run([CLI,"test","--quick","-p",str(p),"-t","1s"],capture_output=True,timeout=4)
     assert ended.returncode==0
     assert not available(p)
     print("PASS local compact test: bounded fixture, exact HTTP APIs, busy/reserved port, Ctrl+C and timed cleanup")
@@ -85,16 +86,20 @@ def caddy(binary):
         with serving(Relay(0,ledger=Ledger(d/"ledger.sqlite3"),stage_secret=secret)) as broker, \
              serving(Ask(0,broker,STAGE_ZONE)) as gate, \
              run_caddy(binary,d,gate.server_port,broker.server_port,secret) as ca:
-            cmd=[sys.executable,"-B","-c",BOOT,str(CLI),"test","-s",f"127.0.0.1:{STAGE_PORT}",
-                 "--tls-name",STAGE_CONTROL,"-n","fixture","-p",str(p)]
-            child=open_process(cmd,dict(os.environ,SSL_CERT_FILE=str(ca),XDG_CONFIG_HOME=str(d/"owner-config")))
-            host="qt-fixture."+STAGE_ZONE
-            try:
-                assert ready(child)==f"https://{host}:{STAGE_PORT}/"
-                API(lambda path,method="GET",body=None:https(ca,host,path,method,body))
-            finally:stop(child)
-            assert https(ca,host,"/")[0]==404
-            assert not available(p)
+            # Legacy test -s still enrolls the compact fixture. An explicit
+            # --quick selects the same behavior without a compatibility notice.
+            for opts,name in (([],"legacy"),(["--quick"],"fixture")):
+                cmd=[sys.executable,"-B","-c",BOOT,str(CLI),"test",*opts,"-s",f"127.0.0.1:{STAGE_PORT}",
+                     "--tls-name",STAGE_CONTROL,"-n",name,"-p",str(p)]
+                child=open_process(cmd,dict(os.environ,SSL_CERT_FILE=str(ca),XDG_CONFIG_HOME=str(d/"owner-config")))
+                host="qt-"+name+"."+STAGE_ZONE
+                try:
+                    assert ready(child)==f"https://{host}:{STAGE_PORT}/"
+                    API(lambda path,method="GET",body=None:https(ca,host,path,method,body))
+                finally:_,stderr=stop(child)
+                assert ("Legacy test -s" in stderr)==(not opts),stderr
+                assert https(ca,host,"/")[0]==404
+                assert not available(p)
     print("PASS actual compact test through standalone Caddy exact guest TLS, including POST and cleanup")
 
 def main():
